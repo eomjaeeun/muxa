@@ -238,11 +238,11 @@ async fn restore(path: &Path) -> Result<()> {
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let snapshot: Snapshot =
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    let existing: HashSet<String> = muxa::tmux::list_sessions()
-        .context("listing tmux sessions")?
-        .into_iter()
-        .map(|s| s.name)
-        .collect();
+    let existing: HashSet<String> = match muxa::tmux::list_sessions() {
+        Ok(sessions) => sessions.into_iter().map(|session| session.name).collect(),
+        Err(error) if is_no_tmux_server(&error) => HashSet::new(),
+        Err(error) => return Err(error).context("listing tmux sessions"),
+    };
 
     for session in &snapshot.sessions {
         let reused = existing.contains(&session.name);
@@ -291,6 +291,17 @@ async fn restore(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn is_no_tmux_server(error: &muxa::tmux::TmuxError) -> bool {
+    let muxa::tmux::TmuxError::NonZero(message) = error else {
+        return false;
+    };
+    let message = message.trim();
+
+    message.starts_with("no server running on ")
+        || (message.starts_with("error connecting to ")
+            && message.ends_with(" (No such file or directory)"))
 }
 
 fn control(args: &[&str]) -> Result<()> {
@@ -345,6 +356,31 @@ async fn populate_pane(pane_id: &str, pane: &SnapshotPane) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identifies_no_tmux_server_errors() {
+        assert!(is_no_tmux_server(&muxa::tmux::TmuxError::NonZero(
+            "no server running on /tmp/tmux-1001/default\n".into()
+        )));
+        assert!(is_no_tmux_server(&muxa::tmux::TmuxError::NonZero(
+            "error connecting to /tmp/tmux-1001/default (No such file or directory)\n".into()
+        )));
+        assert!(is_no_tmux_server(&muxa::tmux::TmuxError::NonZero(
+            "error connecting to /tmp/tmux-1001/default (No such file or directory)".into()
+        )));
+    }
+
+    #[test]
+    fn rejects_other_tmux_errors() {
+        for message in ["tmux: command not found", "permission denied"] {
+            assert!(!is_no_tmux_server(&muxa::tmux::TmuxError::NonZero(
+                message.into()
+            )));
+        }
+        assert!(!is_no_tmux_server(&muxa::tmux::TmuxError::Spawn(
+            std::io::Error::new(std::io::ErrorKind::NotFound, "tmux: command not found")
+        )));
+    }
 
     #[test]
     fn snapshot_json_round_trip_preserves_python_schema() {
