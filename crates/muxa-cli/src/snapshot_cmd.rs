@@ -117,14 +117,8 @@ async fn save(path: &Path, socket: PathBuf) -> Result<()> {
         .snapshot()
         .await
         .context("reading tracked agents from muxad")?;
-    let participants = match collaboration_origin() {
-        Ok(origin) => match client.collaboration_context(&origin).await {
-            Ok(context) => Some(context_participants(context)),
-            Err(error) => {
-                eprintln!("aliases not saved: {error}");
-                None
-            }
-        },
+    let participants = match client.collaboration_context(&collaboration_origin()).await {
+        Ok(context) => Some(context_participants(context)),
         Err(error) => {
             eprintln!("aliases not saved: {error}");
             None
@@ -265,17 +259,32 @@ fn assemble_snapshot(
     snapshot
 }
 
-fn collaboration_origin() -> Result<CollaborationOrigin> {
-    let pane = std::env::var("TMUX_PANE").context("TMUX_PANE is unset")?;
-    Ok(CollaborationOrigin {
-        pane,
-        socket: tmux_socket_name(),
-        console: false,
-    })
+fn collaboration_origin() -> CollaborationOrigin {
+    collaboration_origin_from(std::env::var("TMUX_PANE").ok(), std::env::var("TMUX").ok())
+}
+
+/// Snapshot identity discovery is an operator action, not an agent action.
+///
+/// Keeping a known pane gives room-scoped configurations the same provenance
+/// as the watch console. The daemon represents the console with its own
+/// endpoint, so an agent in that pane remains in `peers`. Outside tmux, the
+/// pane-less console still receives every participant when scope is `host`.
+fn collaboration_origin_from(pane: Option<String>, tmux: Option<String>) -> CollaborationOrigin {
+    let pane = pane.filter(|pane| !pane.is_empty());
+    let socket = pane.as_ref().and_then(|_| tmux_socket_name_from(tmux));
+    CollaborationOrigin {
+        pane: pane.unwrap_or_default(),
+        socket,
+        console: true,
+    }
 }
 
 fn tmux_socket_name() -> Option<String> {
-    std::env::var("TMUX").ok().and_then(|value| {
+    tmux_socket_name_from(std::env::var("TMUX").ok())
+}
+
+fn tmux_socket_name_from(tmux: Option<String>) -> Option<String> {
+    tmux.and_then(|value| {
         let path = value.split(',').next()?.trim();
         Path::new(path)
             .file_name()
@@ -588,6 +597,29 @@ mod tests {
         assert!(!is_no_tmux_server(&muxa::tmux::TmuxError::Spawn(
             std::io::Error::new(std::io::ErrorKind::NotFound, "tmux: command not found")
         )));
+    }
+
+    #[test]
+    fn collaboration_origin_is_always_an_operator_console() {
+        assert_eq!(
+            collaboration_origin_from(
+                Some("%1".into()),
+                Some("/tmp/tmux-1000/default,123,0".into()),
+            ),
+            CollaborationOrigin {
+                pane: "%1".into(),
+                socket: Some("default".into()),
+                console: true,
+            }
+        );
+        assert_eq!(
+            collaboration_origin_from(None, Some("/tmp/tmux-1000/default,123,0".into())),
+            CollaborationOrigin {
+                pane: String::new(),
+                socket: None,
+                console: true,
+            }
+        );
     }
 
     #[test]
