@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use muxa::collaboration::{CollaborationOrigin, Participant, RoomContext};
+use muxa::ipc::{Client, RuntimeError};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, clap::Args)]
@@ -50,6 +52,23 @@ struct SnapshotPane {
     #[serde(default, skip_serializing_if = "SnapshotCwd::is_missing")]
     cwd: SnapshotCwd,
     container: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SavedIdentity {
+    alias: Option<String>,
+    roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PaneAgentIdentity {
+    pane: String,
+    socket: Option<String>,
+    agent_session_id: String,
 }
 
 #[derive(Debug, Default, Serialize, PartialEq, Eq)]
@@ -86,18 +105,38 @@ impl SnapshotCwd {
 pub(crate) async fn run(args: Args, socket: PathBuf) -> Result<()> {
     match args.action {
         SnapshotCommand::Save { file } => save(&file, socket).await,
-        SnapshotCommand::Restore { file } => restore(&file).await,
+        SnapshotCommand::Restore { file } => restore(&file, socket).await,
     }
 }
 
 async fn save(path: &Path, socket: PathBuf) -> Result<()> {
     let panes = muxa::tmux::list_panes().context("listing tmux panes")?;
     let layouts = read_layouts()?;
-    let agents = muxa::ipc::Client::new(socket)
+    let client = Client::new(socket);
+    let agents = client
         .snapshot()
         .await
         .context("reading tracked agents from muxad")?;
-    let snapshot = assemble_snapshot(&panes, &agents, &layouts);
+    let participants = match collaboration_origin() {
+        Ok(origin) => match client.collaboration_context(&origin).await {
+            Ok(context) => Some(context_participants(context)),
+            Err(error) => {
+                eprintln!("aliases not saved: {error}");
+                None
+            }
+        },
+        Err(error) => {
+            eprintln!("aliases not saved: {error}");
+            None
+        }
+    };
+    let pane_agents = pane_agent_identities(&panes, &agents);
+    let identities = participants
+        .as_deref()
+        .map_or_else(HashMap::new, |participants| {
+            match_saved_identities(&pane_agents, participants)
+        });
+    let snapshot = assemble_snapshot(&panes, &agents, &layouts, &identities);
 
     let json = serde_json::to_string_pretty(&snapshot).context("serializing snapshot")?;
     std::fs::write(path, json).with_context(|| format!("writing {}", path.display()))?;
@@ -114,8 +153,15 @@ async fn save(path: &Path, socket: PathBuf) -> Result<()> {
         .flat_map(|w| &w.panes)
         .filter(|p| p.session_id.is_some())
         .count();
+    let alias_count = snapshot
+        .sessions
+        .iter()
+        .flat_map(|s| &s.windows)
+        .flat_map(|w| &w.panes)
+        .filter(|p| p.alias.is_some())
+        .count();
     println!(
-        "saved {pane_count} pane(s) ({agent_count} with an agent) across {} session(s) -> {}",
+        "saved {pane_count} pane(s) ({agent_count} with an agent) across {} session(s) -> {} ({alias_count} alias(es))",
         snapshot.sessions.len(),
         path.display()
     );
@@ -126,6 +172,7 @@ fn assemble_snapshot(
     panes: &[muxa::tmux::PaneInfo],
     agents: &[muxa::state::Agent],
     layouts: &HashMap<(String, String), String>,
+    identities: &HashMap<String, SavedIdentity>,
 ) -> Snapshot {
     let agents_by_pane: HashMap<&str, &muxa::state::Agent> = agents
         .iter()
@@ -180,6 +227,12 @@ fn assemble_snapshot(
                                 SnapshotCwd::Value(pane.current_path.clone())
                             },
                             container,
+                            alias: identities
+                                .get(&pane.pane_id)
+                                .and_then(|identity| identity.alias.clone()),
+                            roles: identities
+                                .get(&pane.pane_id)
+                                .map_or_else(Vec::new, |identity| identity.roles.clone()),
                         },
                         None => SnapshotPane {
                             index,
@@ -188,6 +241,8 @@ fn assemble_snapshot(
                             title: None,
                             cwd: SnapshotCwd::Missing,
                             container,
+                            alias: None,
+                            roles: Vec::new(),
                         },
                     }
                 })
@@ -208,6 +263,97 @@ fn assemble_snapshot(
     }
 
     snapshot
+}
+
+fn collaboration_origin() -> Result<CollaborationOrigin> {
+    let pane = std::env::var("TMUX_PANE").context("TMUX_PANE is unset")?;
+    Ok(CollaborationOrigin {
+        pane,
+        socket: tmux_socket_name(),
+        console: false,
+    })
+}
+
+fn tmux_socket_name() -> Option<String> {
+    std::env::var("TMUX").ok().and_then(|value| {
+        let path = value.split(',').next()?.trim();
+        Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_string)
+    })
+}
+
+fn context_participants(context: RoomContext) -> Vec<Participant> {
+    std::iter::once(context.current)
+        .chain(context.peers)
+        .collect()
+}
+
+fn sockets_match(left: Option<&str>, right: Option<&str>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left == right,
+        _ => true,
+    }
+}
+
+fn is_auto_minted_alias(alias: &str, kind: muxa::AgentKind) -> bool {
+    let family = crate::watch::agent_kind_short(kind);
+    alias
+        .strip_prefix(family)
+        .is_some_and(|suffix| suffix.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn pane_agent_identities(
+    panes: &[muxa::tmux::PaneInfo],
+    agents: &[muxa::state::Agent],
+) -> Vec<PaneAgentIdentity> {
+    panes
+        .iter()
+        .filter_map(|pane| {
+            let agent = agents.iter().find(|agent| {
+                agent.pane.as_deref() == Some(pane.pane_id.as_str())
+                    && sockets_match(agent.tmux_socket.as_deref(), pane.socket.as_deref())
+                    && !agent.session_id.is_empty()
+            })?;
+            Some(PaneAgentIdentity {
+                pane: pane.pane_id.clone(),
+                socket: pane.socket.clone(),
+                agent_session_id: agent.session_id.clone(),
+            })
+        })
+        .collect()
+}
+
+fn match_saved_identities(
+    panes: &[PaneAgentIdentity],
+    participants: &[Participant],
+) -> HashMap<String, SavedIdentity> {
+    let mut matched = HashMap::new();
+    for pane in panes {
+        let Some(participant) = participants.iter().find(|participant| {
+            participant.pane == pane.pane
+                && sockets_match(participant.socket.as_deref(), pane.socket.as_deref())
+                && participant.agent_session_id == pane.agent_session_id
+        }) else {
+            continue;
+        };
+        let alias = participant
+            .alias
+            .as_deref()
+            .filter(|alias| !is_auto_minted_alias(alias, participant.agent_kind))
+            .map(str::to_string);
+        if alias.is_some() || !participant.roles.is_empty() {
+            matched.insert(
+                pane.pane.clone(),
+                SavedIdentity {
+                    alias,
+                    roles: participant.roles.clone(),
+                },
+            );
+        }
+    }
+    matched
 }
 
 fn read_layouts() -> Result<HashMap<(String, String), String>> {
@@ -233,11 +379,21 @@ fn read_layouts() -> Result<HashMap<(String, String), String>> {
         .collect())
 }
 
-async fn restore(path: &Path) -> Result<()> {
+async fn restore(path: &Path, socket: PathBuf) -> Result<()> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let snapshot: Snapshot =
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let restore_identities = snapshot.sessions.iter().any(|session| {
+        session.windows.iter().any(|window| {
+            window
+                .panes
+                .iter()
+                .any(|pane| pane.alias.is_some() || !pane.roles.is_empty())
+        })
+    });
+    let client = restore_identities.then(|| Client::new(socket));
+    let collaboration_socket = tmux_socket_name();
     let existing: HashSet<String> = match muxa::tmux::list_sessions() {
         Ok(sessions) => sessions.into_iter().map(|session| session.name).collect(),
         Err(error) if is_no_tmux_server(&error) => HashSet::new(),
@@ -285,7 +441,13 @@ async fn restore(path: &Path) -> Result<()> {
             panes.sort_by_key(|pane| pane.index);
             for pane in panes {
                 if let Some(pane_id) = pane_ids.get(&pane.index) {
-                    populate_pane(pane_id, pane).await?;
+                    populate_pane(
+                        pane_id,
+                        pane,
+                        client.as_ref(),
+                        collaboration_socket.as_deref(),
+                    )
+                    .await?;
                 }
             }
         }
@@ -317,7 +479,12 @@ fn send(pane_id: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
-async fn populate_pane(pane_id: &str, pane: &SnapshotPane) -> Result<()> {
+async fn populate_pane(
+    pane_id: &str,
+    pane: &SnapshotPane,
+    client: Option<&Client>,
+    socket: Option<&str>,
+) -> Result<()> {
     // These heuristic waits preserve the proven startup sequencing of the old script.
     if let Some(container) = &pane.container {
         let entry = match container.as_str() {
@@ -350,7 +517,48 @@ async fn populate_pane(pane_id: &str, pane: &SnapshotPane) -> Result<()> {
         .filter(|title| !title.is_empty())
         .map_or_else(|| short(8), str::to_string);
     println!("  {pane_id}: resumed {label} ({})", short(12));
+    if let Some(client) = client.filter(|_| pane.alias.is_some() || !pane.roles.is_empty()) {
+        restore_identity(client, pane_id, socket, pane).await;
+    }
     Ok(())
+}
+
+fn is_retryable_identity_error(error: &RuntimeError) -> bool {
+    matches!(error, RuntimeError::Daemon(message) if message.contains(
+        "collaboration origin is not a hook-correlated tracked pane agent"
+    ))
+}
+
+async fn restore_identity(
+    client: &Client,
+    pane_id: &str,
+    socket: Option<&str>,
+    pane: &SnapshotPane,
+) {
+    let origin = CollaborationOrigin {
+        pane: pane_id.to_string(),
+        socket: socket.map(str::to_string),
+        console: false,
+    };
+    let alias_label = pane.alias.as_deref().unwrap_or("<none>");
+    for attempt in 0..=15 {
+        match client
+            .collaboration_set_identity(&origin, pane.alias.as_deref(), &pane.roles)
+            .await
+        {
+            Ok(_) => {
+                println!("  {pane_id}: alias {alias_label}");
+                return;
+            }
+            Err(error) if attempt < 15 && is_retryable_identity_error(&error) => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(error) => {
+                eprintln!("  {pane_id}: could not set alias {alias_label}: {error}");
+                return;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -398,6 +606,8 @@ mod tests {
                             title: Some("agent".into()),
                             cwd: SnapshotCwd::Value("/work".into()),
                             container: None,
+                            alias: Some("builder".into()),
+                            roles: vec!["implementation".into()],
                         },
                         SnapshotPane {
                             index: 1,
@@ -406,6 +616,8 @@ mod tests {
                             title: None,
                             cwd: SnapshotCwd::Missing,
                             container: None,
+                            alias: None,
+                            roles: Vec::new(),
                         },
                         SnapshotPane {
                             index: 2,
@@ -414,6 +626,8 @@ mod tests {
                             title: Some("container".into()),
                             cwd: SnapshotCwd::Null,
                             container: Some("je-dev".into()),
+                            alias: None,
+                            roles: Vec::new(),
                         },
                     ],
                 }],
@@ -424,11 +638,113 @@ mod tests {
             .as_array()
             .unwrap();
         assert_eq!(panes[0]["cwd"], "/work");
+        assert_eq!(panes[0]["alias"], "builder");
+        assert_eq!(panes[0]["roles"][0], "implementation");
         assert!(!panes[1].as_object().unwrap().contains_key("kind"));
         assert!(!panes[1].as_object().unwrap().contains_key("title"));
         assert!(!panes[1].as_object().unwrap().contains_key("cwd"));
+        assert!(!panes[1].as_object().unwrap().contains_key("alias"));
+        assert!(!panes[1].as_object().unwrap().contains_key("roles"));
         assert!(panes[2].as_object().unwrap().contains_key("cwd"));
         assert!(panes[2]["cwd"].is_null());
+        assert!(!panes[2].as_object().unwrap().contains_key("alias"));
+        assert!(!panes[2].as_object().unwrap().contains_key("roles"));
         assert_eq!(serde_json::from_value::<Snapshot>(value).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn legacy_snapshot_without_identity_fields_deserializes() {
+        let snapshot: Snapshot = serde_json::from_str(
+            r#"{"sessions":[{"name":"work","windows":[{"name":"main","layout":"x","panes":[{"index":0,"session_id":"abc","container":null}]}]}]}"#,
+        )
+        .unwrap();
+        let pane = &snapshot.sessions[0].windows[0].panes[0];
+        assert_eq!(pane.alias, None);
+        assert!(pane.roles.is_empty());
+    }
+
+    fn participant(pane: &str, session: &str, alias: Option<&str>, roles: &[&str]) -> Participant {
+        Participant {
+            agent_kind: muxa::AgentKind::ClaudeCode,
+            agent_session_id: session.into(),
+            pane: pane.into(),
+            socket: Some("default".into()),
+            room: muxa::collaboration::RoomId {
+                host: "host".into(),
+                socket: Some("default".into()),
+                window_id: "@1".into(),
+            },
+            tmux_session_id: None,
+            tmux_session_name: None,
+            window_name: None,
+            state: muxa::AgentState::Idle,
+            cwd: None,
+            alias: alias.map(str::to_string),
+            roles: roles.iter().map(|role| (*role).to_string()).collect(),
+            console: false,
+        }
+    }
+
+    #[test]
+    fn identities_match_pane_socket_and_agent_session() {
+        let panes = vec![
+            PaneAgentIdentity {
+                pane: "%1".into(),
+                socket: Some("default".into()),
+                agent_session_id: "session-1".into(),
+            },
+            PaneAgentIdentity {
+                pane: "%2".into(),
+                socket: Some("default".into()),
+                agent_session_id: "session-2".into(),
+            },
+            PaneAgentIdentity {
+                pane: "%3".into(),
+                socket: Some("default".into()),
+                agent_session_id: "session-3".into(),
+            },
+            PaneAgentIdentity {
+                pane: "%4".into(),
+                socket: Some("other".into()),
+                agent_session_id: "session-4".into(),
+            },
+            PaneAgentIdentity {
+                pane: "%5".into(),
+                socket: Some("default".into()),
+                agent_session_id: "session-5".into(),
+            },
+        ];
+        let participants = vec![
+            participant("%1", "session-1", Some("builder"), &["implementation"]),
+            participant("%2", "wrong-session", Some("reviewer"), &[]),
+            participant("%3", "session-3", Some("claude2"), &[]),
+            participant("%4", "session-4", Some("remote"), &[]),
+        ];
+
+        let matched = match_saved_identities(&panes, &participants);
+        assert_eq!(
+            matched.get("%1"),
+            Some(&SavedIdentity {
+                alias: Some("builder".into()),
+                roles: vec!["implementation".into()],
+            })
+        );
+        assert!(!matched.contains_key("%2"));
+        assert!(!matched.contains_key("%3"));
+        assert!(!matched.contains_key("%4"));
+        assert!(!matched.contains_key("%5"));
+    }
+
+    #[test]
+    fn classifies_only_unknown_origin_as_retryable() {
+        assert!(is_retryable_identity_error(&RuntimeError::Daemon(
+            "collaboration origin is not a hook-correlated tracked pane agent: %7; trigger an agent event or restart the agent".into()
+        )));
+        assert!(!is_retryable_identity_error(&RuntimeError::Daemon(
+            "alias already in use: builder".into()
+        )));
+        assert!(!is_retryable_identity_error(&RuntimeError::Timeout(
+            Duration::from_secs(1)
+        )));
     }
 }
