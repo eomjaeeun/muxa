@@ -1,9 +1,9 @@
 //! Claude Code transcript JSONL parser.
 //!
-//! Claude Code's `Stop` hook fires at the end of every assistant turn but
-//! does not include the response body in the hook payload — it gives only
-//! a `transcript_path` pointing at a JSONL file. Each line is a JSON object;
-//! assistant messages have shape:
+//! Claude Code's `Stop` hook fires at the end of a successful assistant turn
+//! but does not include the response body in the hook payload — it gives
+//! only a `transcript_path` pointing at a JSONL file. Each line is a JSON
+//! object; assistant messages have shape:
 //!
 //! ```json
 //! {
@@ -124,12 +124,10 @@ pub enum TurnOutcome {
 
 /// Walk the transcript tail and return whichever signal landed *last*.
 ///
-/// Two-tracker scan rather than a "find last rate-limit" pass: when a
-/// session is rate-limited and the user later types "continue" + gets
-/// served a real turn, the rate-limit entry is still in the tail but
-/// the agent is no longer blocked. We must report the more recent
-/// outcome of the two — anything else would leave the watch row glowing
-/// red after the user is back to normal work.
+/// A real user prompt starts a new turn and clears older outcomes. Within
+/// that turn, the latest recognized assistant response or rate-limit signal
+/// wins. Tool-result user entries do not start turns: they are part of the
+/// assistant turn already underway.
 ///
 /// Returns `None` for any failure mode (file missing, malformed lines,
 /// no recognizable entry in the window) — same silent-failure contract
@@ -143,11 +141,37 @@ pub fn last_turn_outcome(path: &Path) -> Option<TurnOutcome> {
     let reader = BufReader::new(f);
     let mut latest: Option<TurnOutcome> = None;
     for line in reader.lines().map_while(Result::ok) {
+        if is_real_user_prompt(&line) {
+            latest = None;
+        }
         if let Some(outcome) = classify_transcript_line(&line) {
             latest = Some(outcome);
         }
     }
     latest
+}
+
+/// Whether this line starts a new real user turn. Tool-result-only user
+/// entries belong to the assistant turn already in progress and therefore
+/// must not discard an outcome found earlier in that turn.
+fn is_real_user_prompt(line: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+        return false;
+    };
+    if v.get("type").and_then(serde_json::Value::as_str) != Some("user")
+        || v.get("isMeta").and_then(serde_json::Value::as_bool) == Some(true)
+        || v.get("isSidechain").and_then(serde_json::Value::as_bool) == Some(true)
+    {
+        return false;
+    }
+
+    match v.get("message").and_then(|message| message.get("content")) {
+        Some(serde_json::Value::String(_)) => true,
+        Some(serde_json::Value::Array(content)) => !content.iter().any(|item| {
+            item.get("type").and_then(serde_json::Value::as_str) == Some("tool_result")
+        }),
+        _ => false,
+    }
 }
 
 /// Classify a single transcript line into a turn outcome. Walking
@@ -218,8 +242,17 @@ fn classify_transcript_line(line: &str) -> Option<TurnOutcome> {
 /// start of a trimmed line keeps the real signal and drops the quotes.
 fn tool_result_reports_rate_limit(text: &str) -> bool {
     text.lines().map(str::trim_start).any(|line| {
-        line.starts_with("You've hit your limit") || line.starts_with("Claude usage limit reached")
+        claude_hit_your_limit_phrase(line) || line.starts_with("Claude usage limit reached")
     })
+}
+
+fn claude_hit_your_limit_phrase(line: &str) -> bool {
+    const PREFIX: &str = "You've hit your ";
+    let Some(rest) = line.strip_prefix(PREFIX) else {
+        return false;
+    };
+    let phrase = rest.split_once(" · ").map_or(rest, |(before, _)| before);
+    phrase == "limit" || phrase.ends_with(" limit")
 }
 
 /// Session-level summary signals captured from the transcript tail.
@@ -420,6 +453,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn real_prompt_clears_stale_rate_limit_before_unflushed_response() {
+        let f = write(&[
+            r#"{"type":"assistant","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"You've hit your limit · resets 2:40pm"}]},"error":"rate_limit","apiErrorStatus":429}"#,
+            r#"{"type":"user","message":{"role":"user","content":"continue"}}"#,
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"Bash","input":{}}]}}"#,
+        ]);
+        assert_eq!(last_turn_outcome(f.path()), None);
+    }
+
+    #[test]
+    fn synthetic_rate_limit_after_prompt_remains_rate_limited() {
+        let f = write(&[
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"continue"}]}}"#,
+            r#"{"type":"assistant","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"You've hit your session limit · resets 5:20pm"}]},"error":"rate_limit","apiErrorStatus":429}"#,
+        ]);
+        assert!(matches!(
+            last_turn_outcome(f.path()),
+            Some(TurnOutcome::RateLimited(_))
+        ));
+    }
+
+    #[test]
+    fn tool_result_only_user_line_does_not_clear_rate_limit() {
+        let f = write(&[
+            r#"{"type":"assistant","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"You've hit your limit · resets 2:40pm"}]},"error":"rate_limit","apiErrorStatus":429}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ordinary tool output"}]}}"#,
+        ]);
+        assert!(matches!(
+            last_turn_outcome(f.path()),
+            Some(TurnOutcome::RateLimited(_))
+        ));
+    }
+
+    #[test]
+    fn meta_and_sidechain_user_prompts_do_not_clear_rate_limit() {
+        for marker in [r#""isMeta":true"#, r#""isSidechain":true"#] {
+            let prompt = format!(
+                r#"{{"type":"user",{marker},"message":{{"role":"user","content":"injected prompt"}}}}"#
+            );
+            let f = write(&[
+                r#"{"type":"assistant","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"You've hit your limit · resets 2:40pm"}]},"error":"rate_limit","apiErrorStatus":429}"#,
+                &prompt,
+            ]);
+            assert!(matches!(
+                last_turn_outcome(f.path()),
+                Some(TurnOutcome::RateLimited(_))
+            ));
+        }
+    }
+
     /// Sub-agent rate-limit surfaces in the parent transcript as a
     /// `tool_result` body without the structured `error` field.
     #[test]
@@ -432,6 +516,31 @@ mod tests {
                 assert!(text.contains("You've hit your limit"));
             }
             other => panic!("expected RateLimited, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tool_result_with_session_limit_text_classified_as_rate_limited() {
+        let f = write(&[
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"You've hit your session limit · resets 5:20pm (Asia/Seoul)"}]}}"#,
+        ]);
+        assert!(matches!(
+            last_turn_outcome(f.path()),
+            Some(TurnOutcome::RateLimited(_))
+        ));
+    }
+
+    #[test]
+    fn tool_result_with_other_named_limit_text_classified_as_rate_limited() {
+        for wording in ["weekly limit", "Opus limit"] {
+            let line = format!(
+                r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"You've hit your {wording} · resets tomorrow"}}]}}}}"#
+            );
+            let f = write(&[&line]);
+            assert!(matches!(
+                last_turn_outcome(f.path()),
+                Some(TurnOutcome::RateLimited(_))
+            ));
         }
     }
 
@@ -458,6 +567,7 @@ mod tests {
     fn tool_result_quoting_the_phrase_is_not_a_rate_limit() {
         for quote in [
             r"of them hits `You've hit your limit · resets 2:40pm`, and the session sits",
+            r"the message was You've hit your session limit · resets 5:20pm",
             r#"58:    /// before the failure (e.g., `\"You've hit your limit · resets …\"`)."#,
             r#"if text.contains(\"You've hit your limit\") || text.contains(\"Claude usage limit reached\")"#,
         ] {

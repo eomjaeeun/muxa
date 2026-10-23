@@ -19,6 +19,9 @@
     "Stop": [
       { "hooks": [{ "type": "command", "command": "muxa hook claude --event stop" }] }
     ],
+    "StopFailure": [
+      { "hooks": [{ "type": "command", "command": "muxa hook claude --event stop_failure" }] }
+    ],
     "SessionEnd": [
       { "hooks": [{ "type": "command", "command": "muxa hook claude --event session_end" }] }
     ]

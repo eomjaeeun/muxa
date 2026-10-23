@@ -29,6 +29,7 @@ const HOOK_EVENTS: &[(&str, &str)] = &[
     ("PostToolUse", "post_tool_use"),
     ("Notification", "notification"),
     ("Stop", "stop"),
+    ("StopFailure", "stop_failure"),
     ("SessionEnd", "session_end"),
 ];
 
@@ -261,6 +262,30 @@ mod tests {
         let (second, report) = upsert(&first).unwrap();
         assert_eq!(report.outcome, Outcome::Unchanged);
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn upsert_adds_only_missing_stop_failure_hook() {
+        let (current, _) = upsert("").unwrap();
+        let mut v: Value = serde_json::from_str(&current).unwrap();
+        v["hooks"].as_object_mut().unwrap().remove("StopFailure");
+        let without_stop_failure = pretty_print(&v).unwrap();
+
+        let (out, report) = upsert(&without_stop_failure).unwrap();
+        assert_eq!(report.outcome, Outcome::Replaced);
+        let updated: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            updated["hooks"].as_object().unwrap().len(),
+            HOOK_EVENTS.len()
+        );
+        for (event, flag) in HOOK_EVENTS {
+            let entries = updated["hooks"][event].as_array().unwrap();
+            assert_eq!(entries.len(), 1, "unexpected entries for {event}");
+            assert_eq!(
+                entries[0]["hooks"][0]["command"],
+                format!("muxa hook claude --event {flag}")
+            );
+        }
     }
 
     #[test]
