@@ -68,8 +68,10 @@ use crate::tmux::PaneInfo;
 /// Codex's TUI treats an immediate trailing Enter as part of a pasted burst,
 /// leaving the prompt composed but unsubmitted. All control-plane send paths
 /// use the same delay so dashboard sends, MCP sends, and collaboration wakes
-/// behave consistently.
-pub const PROMPT_SUBMIT_GRACE: Duration = Duration::from_millis(120);
+/// behave consistently. 120ms was too short on a loaded host (load ~35):
+/// the text landed but the Enter arrived inside the paste burst, leaving the
+/// prompt composed and unsubmitted.
+pub const PROMPT_SUBMIT_GRACE: Duration = Duration::from_millis(400);
 
 /// Whether a pane observation is authoritative enough for destructive use.
 ///
