@@ -666,7 +666,7 @@ pub(crate) const SESSION_FMT: &str =
     "#{session_id}\t#{session_name}\t#{session_attached}\t#{session_group}";
 pub(crate) const CLIENT_FMT: &str =
     "#{client_name}\t#{client_session}\t#{client_control_mode}\t#{client_activity}\t#{client_created}\t#{pane_in_mode}";
-const FOCUS_FMT: &str = "#{pane_id}\t#{session_name}\t#{window_active}\t#{pane_active}";
+const FOCUS_FMT: &str = "#{pane_id}\t#{session_name}\t#{window_active}";
 
 /// Parse the `\t`-separated stdout of `tmux list-panes -F PANE_FMT` into
 /// `PaneInfo` rows. Lines with too few columns are silently skipped — the
@@ -946,7 +946,9 @@ pub fn list_clients() -> Result<Vec<ClientInfo>, TmuxError> {
     Ok(parse_client_lines(&stdout))
 }
 
-/// Pane ids currently displayed by interactive tmux clients.
+/// Pane ids currently displayed by interactive tmux clients: every pane of
+/// the active window, not just the active pane, so split agents sharing a
+/// window pause together while the user looks at either one.
 ///
 /// This deliberately joins two server-wide inventories instead of using an
 /// unpinned `display-message`: the latter resolves against tmux's last-active
@@ -991,8 +993,7 @@ fn parse_focused_pane_lines(
             let pane = cols.next()?;
             let session = cols.next()?;
             let window_active = cols.next()?;
-            let pane_active = cols.next()?;
-            (interactive_sessions.contains(session) && window_active == "1" && pane_active == "1")
+            (interactive_sessions.contains(session) && window_active == "1")
                 .then(|| pane.to_string())
         })
         .collect()
@@ -1706,14 +1707,17 @@ mod tests {
     }
 
     #[test]
-    fn focused_panes_join_interactive_client_sessions_with_active_rows() {
+    fn focused_panes_cover_every_pane_of_active_windows() {
         let sessions = HashSet::from(["main".to_string(), "other".to_string()]);
         let panes = parse_focused_pane_lines(
-            "%1\tmain\t1\t1\n%2\tmain\t1\t0\n%3\tmain\t0\t1\n%4\tother\t1\t1\n%5\tautomation\t1\t1\n",
+            "%1\tmain\t1\n%2\tmain\t1\n%3\tmain\t0\n%4\tother\t1\n%5\tautomation\t1\n",
             &sessions,
         );
 
-        assert_eq!(panes, HashSet::from(["%1".to_string(), "%4".to_string()]));
+        assert_eq!(
+            panes,
+            HashSet::from(["%1".to_string(), "%2".to_string(), "%4".to_string()])
+        );
     }
 
     #[test]
