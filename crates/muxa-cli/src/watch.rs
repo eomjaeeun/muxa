@@ -3490,6 +3490,9 @@ struct CollaborationComposer {
     /// saved composer cursor; it never sends without a second, deliberate
     /// Enter.
     skill_palette: Option<MessageSkillPalette>,
+    /// Set by a first Esc over a non-empty draft; a second consecutive Esc
+    /// discards it. Any other key clears it.
+    esc_armed: bool,
 }
 
 impl CollaborationComposer {
@@ -3500,6 +3503,7 @@ impl CollaborationComposer {
             input: String::new(),
             cursor: 0,
             skill_palette: None,
+            esc_armed: false,
         }
     }
 
@@ -13046,7 +13050,24 @@ fn handle_collaboration_composer_event(
     {
         return handle_message_skill_palette_event(code, modifiers, app);
     }
+    let esc_armed = app
+        .collaboration_composer
+        .as_mut()
+        .is_some_and(|composer| std::mem::take(&mut composer.esc_armed));
     match code {
+        KeyCode::Esc
+            if !esc_armed
+                && app
+                    .collaboration_composer
+                    .as_ref()
+                    .is_some_and(|composer| !composer.input.is_empty()) =>
+        {
+            if let Some(composer) = app.collaboration_composer.as_mut() {
+                composer.esc_armed = true;
+            }
+            app.set_hint("press Esc again to discard the draft", HintLevel::Warn);
+            Action::None
+        }
         KeyCode::Esc => Action::CancelCollaborationComposer,
         KeyCode::Backspace
             if app
@@ -24699,6 +24720,35 @@ mod tests {
 
         assert!(matches!(
             handle_collaboration_composer_event(KeyCode::Backspace, KeyModifiers::NONE, &mut app),
+            Action::CancelCollaborationComposer
+        ));
+    }
+
+    #[test]
+    fn esc_needs_a_second_press_to_discard_a_draft() {
+        let mut app = collaboration_watch_app();
+        open_watch_collaboration_composer(&mut app);
+        app.collaboration_composer.as_mut().unwrap().insert('h');
+
+        assert!(matches!(
+            handle_collaboration_composer_event(KeyCode::Esc, KeyModifiers::NONE, &mut app),
+            Action::None
+        ));
+        // Typing in between disarms the first Esc.
+        handle_collaboration_composer_event(KeyCode::Char('i'), KeyModifiers::NONE, &mut app);
+        assert!(matches!(
+            handle_collaboration_composer_event(KeyCode::Esc, KeyModifiers::NONE, &mut app),
+            Action::None
+        ));
+        assert!(matches!(
+            handle_collaboration_composer_event(KeyCode::Esc, KeyModifiers::NONE, &mut app),
+            Action::CancelCollaborationComposer
+        ));
+
+        // An empty composer still closes on a single Esc.
+        open_watch_collaboration_composer(&mut app);
+        assert!(matches!(
+            handle_collaboration_composer_event(KeyCode::Esc, KeyModifiers::NONE, &mut app),
             Action::CancelCollaborationComposer
         ));
     }
