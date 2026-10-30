@@ -13223,9 +13223,9 @@ fn handle_collaboration_composer_event(
             Action::CancelCollaborationComposer
         }
         // Shift-Enter only reaches us when the terminal (and tmux, with
-        // `extended-keys`) reports modified Enter; Alt-Enter and Ctrl-J work
-        // on any terminal.
-        KeyCode::Enter if modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+        // `extended-keys`) reports modified Enter; Ctrl-J works on any
+        // terminal.
+        KeyCode::Enter if modifiers.contains(KeyModifiers::SHIFT) => {
             if let Some(composer) = app.collaboration_composer.as_mut() {
                 composer.insert('\n');
             }
@@ -15123,9 +15123,9 @@ fn render_collaboration_composer(f: &mut Frame, area: Rect, app: &App) {
 }
 
 /// Columns left for message text inside a composer `width` wide: two
-/// borders plus the two-column `> ` prefix.
+/// borders, the two-column `> ` prefix and one column of right padding.
 fn composer_text_width(width: u16) -> usize {
-    usize::from(width.saturating_sub(4)).max(1)
+    usize::from(width.saturating_sub(5)).max(1)
 }
 
 /// Lay `input` out in rows of at most `width` columns, breaking at `\n`
@@ -24994,13 +24994,12 @@ mod tests {
     }
 
     #[test]
-    fn shift_or_alt_enter_and_ctrl_j_insert_a_newline() {
+    fn shift_enter_and_ctrl_j_insert_a_newline() {
         let mut app = collaboration_watch_app();
         open_watch_collaboration_composer(&mut app);
         app.collaboration_composer.as_mut().unwrap().insert('a');
         for (code, modifiers) in [
             (KeyCode::Enter, KeyModifiers::SHIFT),
-            (KeyCode::Enter, KeyModifiers::ALT),
             (KeyCode::Char('j'), KeyModifiers::CONTROL),
         ] {
             assert!(matches!(
@@ -25008,7 +25007,7 @@ mod tests {
                 Action::None
             ));
         }
-        assert_eq!(app.collaboration_composer.as_ref().unwrap().input, "a\n\n\n");
+        assert_eq!(app.collaboration_composer.as_ref().unwrap().input, "a\n\n");
     }
 
     #[test]
