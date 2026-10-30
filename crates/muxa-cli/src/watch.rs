@@ -8016,6 +8016,7 @@ impl<B: Backend + io::Write> Drop for TerminalGuard<B> {
     fn drop(&mut self) {
         if let Some(mut t) = self.terminal.take() {
             let _ = disable_raw_mode();
+            let _ = t.backend_mut().write_all(MODIFY_OTHER_KEYS_RESET);
             let _ = execute!(
                 t.backend_mut(),
                 LeaveAlternateScreen,
@@ -8026,6 +8027,9 @@ impl<B: Backend + io::Write> Drop for TerminalGuard<B> {
         }
     }
 }
+
+const MODIFY_OTHER_KEYS_ON: &[u8] = b"\x1b[>4;1m";
+const MODIFY_OTHER_KEYS_RESET: &[u8] = b"\x1b[>4m";
 
 fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
     enable_raw_mode()?;
@@ -8042,6 +8046,10 @@ fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
         EnableMouseCapture,
         EnableBracketedPaste
     )?;
+    // xterm modifyOtherKeys: lets tmux (with `extended-keys on`) forward
+    // Shift-Enter as a distinct key instead of a bare Enter that sends.
+    stdout.write_all(MODIFY_OTHER_KEYS_ON)?;
+    stdout.flush()?;
     let backend = CrosstermBackend::new(stdout);
     Ok(Terminal::new(backend)?)
 }
@@ -13214,6 +13222,21 @@ fn handle_collaboration_composer_event(
         {
             Action::CancelCollaborationComposer
         }
+        // Shift-Enter only reaches us when the terminal (and tmux, with
+        // `extended-keys`) reports modified Enter; Alt-Enter and Ctrl-J work
+        // on any terminal.
+        KeyCode::Enter if modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+            if let Some(composer) = app.collaboration_composer.as_mut() {
+                composer.insert('\n');
+            }
+            Action::None
+        }
+        KeyCode::Char('j') if modifiers.contains(KeyModifiers::CONTROL) => {
+            if let Some(composer) = app.collaboration_composer.as_mut() {
+                composer.insert('\n');
+            }
+            Action::None
+        }
         KeyCode::Enter => composer_submit_action(app),
         KeyCode::Tab => {
             if composer_cycle_option(app) {
@@ -13875,7 +13898,20 @@ pub(crate) fn render(f: &mut Frame, app: &mut App) {
             .collaboration_composer
             .as_ref()
             .is_some_and(|composer| composer.skill_palette.is_some());
-        let popup_area = message_composer_rect(topology_area, skills_open);
+        let popup_area = if skills_open {
+            message_composer_rect(topology_area, true)
+        } else {
+            let rows = app.collaboration_composer.as_ref().map_or(1, |composer| {
+                wrap_composer_input(
+                    &composer.input,
+                    composer.cursor,
+                    composer_text_width(topology_area.width),
+                )
+                .0
+                .len()
+            });
+            growing_prompt_rect(topology_area, rows)
+        };
         f.render_widget(Clear, popup_area);
         render_collaboration_composer(f, popup_area, app);
     }
@@ -15042,8 +15078,6 @@ fn place_spawn_cursor(
 }
 
 fn render_collaboration_composer(f: &mut Frame, area: Rect, app: &App) {
-    use unicode_width::UnicodeWidthStr;
-
     let theme = watch_theme(app.watch_cfg.theme.unwrap_or_default());
     let composer = app
         .collaboration_composer
@@ -15060,26 +15094,80 @@ fn render_collaboration_composer(f: &mut Frame, area: Rect, app: &App) {
         .border_type(theme.border_type)
         .title(title);
     let inner = block.inner(area);
-    let visible_input =
-        truncate_prompt_input(&composer.input, inner.width.saturating_sub(2) as usize);
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::raw("> "),
-            Span::raw(visible_input.text.clone()),
-        ]))
-        .block(block),
-        area,
-    );
+    let (rows, (cursor_row, cursor_col)) =
+        wrap_composer_input(&composer.input, composer.cursor, composer_text_width(area.width));
+    let height = usize::from(inner.height.max(1));
+    let scroll = (cursor_row + 1).saturating_sub(height);
+    let lines: Vec<Line> = rows
+        .into_iter()
+        .enumerate()
+        .skip(scroll)
+        .take(height)
+        .map(|(i, row)| {
+            let prefix = if i == 0 { "> " } else { "  " };
+            Line::from(vec![Span::raw(prefix), Span::raw(row)])
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines).block(block), area);
 
-    let cursor_visible = composer.cursor.saturating_sub(visible_input.skipped_chars);
-    let before_cursor: String = visible_input.text.chars().take(cursor_visible).collect();
     let cursor_x = inner
         .x
         .saturating_add(2)
-        .saturating_add(u16::try_from(before_cursor.width()).unwrap_or(u16::MAX));
+        .saturating_add(u16::try_from(cursor_col).unwrap_or(u16::MAX));
+    let cursor_y = inner
+        .y
+        .saturating_add(u16::try_from(cursor_row - scroll).unwrap_or(u16::MAX));
     if inner.height > 0 && cursor_x < inner.x.saturating_add(inner.width) {
-        f.set_cursor_position((cursor_x, inner.y));
+        f.set_cursor_position((cursor_x, cursor_y));
     }
+}
+
+/// Columns left for message text inside a composer `width` wide: two
+/// borders plus the two-column `> ` prefix.
+fn composer_text_width(width: u16) -> usize {
+    usize::from(width.saturating_sub(4)).max(1)
+}
+
+/// Lay `input` out in rows of at most `width` columns, breaking at `\n`
+/// and soft-wrapping long lines. Returns the rows and the cursor's
+/// `(row, col)`; a cursor sitting exactly at a full row's end moves to the
+/// start of the next row, so it always lands inside the text area.
+fn wrap_composer_input(
+    input: &str,
+    cursor: usize,
+    width: usize,
+) -> (Vec<String>, (usize, usize)) {
+    use unicode_width::UnicodeWidthChar;
+
+    let mut rows = vec![String::new()];
+    let mut col = 0;
+    let mut at = None;
+    for (i, c) in input.chars().enumerate() {
+        let w = c.width().unwrap_or(0);
+        if c != '\n' && col + w > width {
+            rows.push(String::new());
+            col = 0;
+        }
+        if i == cursor {
+            at = Some((rows.len() - 1, col));
+        }
+        if c == '\n' {
+            rows.push(String::new());
+            col = 0;
+        } else {
+            rows.last_mut().expect("rows is never empty").push(c);
+            col += w;
+        }
+    }
+    let at = at.unwrap_or_else(|| {
+        if col >= width {
+            rows.push(String::new());
+            (rows.len() - 1, 0)
+        } else {
+            (rows.len() - 1, col)
+        }
+    });
+    (rows, at)
 }
 
 fn render_message_skill_palette(
@@ -15950,6 +16038,20 @@ fn air_artifact_detail_line(
 /// border plus one editable line.
 fn bottom_prompt_rect(r: Rect) -> Rect {
     let height = r.height.min(3);
+    Rect {
+        x: r.x,
+        y: r.y.saturating_add(r.height.saturating_sub(height)),
+        width: r.width,
+        height,
+    }
+}
+
+/// Bottom-anchored prompt box tall enough for `rows` wrapped input rows,
+/// capped at half the parent so the list above stays in view.
+fn growing_prompt_rect(r: Rect, rows: usize) -> Rect {
+    let max_rows = (r.height / 2).saturating_sub(2).max(1);
+    let rows = u16::try_from(rows).unwrap_or(u16::MAX).clamp(1, max_rows);
+    let height = r.height.min(rows + 2);
     Rect {
         x: r.x,
         y: r.y.saturating_add(r.height.saturating_sub(height)),
@@ -24869,6 +24971,44 @@ mod tests {
             handle_collaboration_composer_event(KeyCode::Backspace, KeyModifiers::NONE, &mut app),
             Action::CancelCollaborationComposer
         ));
+    }
+
+    #[test]
+    fn composer_input_wraps_at_width_and_newlines() {
+        let (rows, at) = wrap_composer_input("abcdefg", 7, 3);
+        assert_eq!(rows, vec!["abc", "def", "g"]);
+        assert_eq!(at, (2, 1));
+
+        // Cursor at the end of a full row moves onto a fresh row.
+        let (rows, at) = wrap_composer_input("abcdef", 6, 3);
+        assert_eq!(rows, vec!["abc", "def", ""]);
+        assert_eq!(at, (2, 0));
+
+        let (rows, at) = wrap_composer_input("ab\ncd", 3, 10);
+        assert_eq!(rows, vec!["ab", "cd"]);
+        assert_eq!(at, (1, 0));
+
+        // Wide (CJK) characters count two columns.
+        let (rows, _) = wrap_composer_input("가나다", 0, 4);
+        assert_eq!(rows, vec!["가나", "다"]);
+    }
+
+    #[test]
+    fn shift_or_alt_enter_and_ctrl_j_insert_a_newline() {
+        let mut app = collaboration_watch_app();
+        open_watch_collaboration_composer(&mut app);
+        app.collaboration_composer.as_mut().unwrap().insert('a');
+        for (code, modifiers) in [
+            (KeyCode::Enter, KeyModifiers::SHIFT),
+            (KeyCode::Enter, KeyModifiers::ALT),
+            (KeyCode::Char('j'), KeyModifiers::CONTROL),
+        ] {
+            assert!(matches!(
+                handle_collaboration_composer_event(code, modifiers, &mut app),
+                Action::None
+            ));
+        }
+        assert_eq!(app.collaboration_composer.as_ref().unwrap().input, "a\n\n\n");
     }
 
     #[test]
