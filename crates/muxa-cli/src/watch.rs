@@ -2564,6 +2564,26 @@ fn persist_watch_inspector_split(path: &Path, label: &str) -> std::result::Resul
 /// Persist the last request badges as watch preferences. They belong in the
 /// existing `[watch]` table because they are composer UI state, not daemon
 /// collaboration policy.
+const MESSAGE_KEEPS_FILE: &str = "message-keeps.json";
+const MESSAGE_KEEPS_MAX: usize = 50;
+
+fn load_message_keeps(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn persist_message_keeps(path: &Path, keeps: &[String]) -> std::result::Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(keeps).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+}
+
 fn persist_watch_collaboration_defaults(
     path: &Path,
     defaults: CollaborationComposeDefaults,
@@ -3493,6 +3513,15 @@ struct CollaborationComposer {
     /// Set by a first Esc over a non-empty draft; a second consecutive Esc
     /// discards it. Any other key clears it.
     esc_armed: bool,
+    /// Index into `App::message_keeps` while `↑`/`↓` browse it; any other
+    /// key ends browsing so the next `↑` starts from the newest keep again.
+    keep_cursor: Option<usize>,
+    /// The input as it was when browsing started, restored by `↓` past the
+    /// newest keep.
+    keep_live_draft: String,
+    /// The keep last recalled into this composer. Sending removes it from
+    /// the list; keeping again replaces it.
+    recalled_keep: Option<String>,
 }
 
 impl CollaborationComposer {
@@ -3504,6 +3533,9 @@ impl CollaborationComposer {
             cursor: 0,
             skill_palette: None,
             esc_armed: false,
+            keep_cursor: None,
+            keep_live_draft: String::new(),
+            recalled_keep: None,
         }
     }
 
@@ -3929,6 +3961,12 @@ pub(crate) struct App {
     /// Reusable templates loaded once from `[message.skills]`; palette
     /// filtering never touches disk or the daemon.
     message_skills: BTreeMap<String, String>,
+    /// Message drafts set aside with `Ctrl-K`, newest first. Content only:
+    /// the target, kind and mode of the composer they came from are not
+    /// kept, so any composer can recall any keep with `↑`/`↓`.
+    message_keeps: Vec<String>,
+    /// Where `message_keeps` is saved; `None` keeps them in memory only.
+    message_keeps_path: Option<PathBuf>,
     /// Add/update form layered over an active message or ask skill palette.
     message_skill_editor: Option<MessageSkillEditor>,
     /// Last kind/mode chosen in a request composer. Seeded from `[watch]`
@@ -4246,6 +4284,8 @@ impl App {
             collaboration_marks: std::collections::HashSet::new(),
             broadcast_report: None,
             message_skills: BTreeMap::new(),
+            message_keeps: Vec::new(),
+            message_keeps_path: None,
             message_skill_editor: None,
             collaboration_compose_defaults,
             spawn: None,
@@ -6192,6 +6232,16 @@ impl App {
     /// Stamp a transient footer hint from the result of a quick action.
     /// The renderer reads this back and hides the default keybinding
     /// strip while the hint is fresh — see `FOOTER_HINT_TTL`.
+    fn save_message_keeps(&mut self) {
+        if let Some(Err(error)) = self
+            .message_keeps_path
+            .as_deref()
+            .map(|path| persist_message_keeps(path, &self.message_keeps))
+        {
+            self.set_hint(format!("message keep save failed: {error}"), HintLevel::Warn);
+        }
+    }
+
     pub(crate) fn set_hint(&mut self, message: impl Into<String>, level: HintLevel) {
         self.footer_hint = Some(FooterHint {
             message: message.into(),
@@ -8623,6 +8673,12 @@ pub async fn run(
 
     let mut app = App::with_config(watch_cfg);
     app.message_skills = message_composer.skills;
+    app.message_keeps_path = sort_persist_path
+        .as_deref()
+        .map(|path| path.with_file_name(MESSAGE_KEEPS_FILE));
+    if let Some(path) = app.message_keeps_path.as_deref() {
+        app.message_keeps = load_message_keeps(path);
+    }
     // The unified console observes every active host. The set threads
     // through the priming refresh and the background task; the live
     // capture path resolves a backend per pane-id namespace instead.
@@ -12755,6 +12811,62 @@ fn composer_cycle_mode(app: &mut App) -> bool {
     }
 }
 
+/// `Ctrl-K`: set the draft aside, newest first, and clear the input.
+fn composer_keep_draft(app: &mut App) {
+    let Some(composer) = app.collaboration_composer.as_mut() else {
+        return;
+    };
+    if composer.input.trim().is_empty() {
+        app.set_hint("nothing to keep", HintLevel::Warn);
+        return;
+    }
+    let draft = std::mem::take(&mut composer.input);
+    composer.cursor = 0;
+    let replaced = composer.recalled_keep.take();
+    app.message_keeps
+        .retain(|keep| *keep != draft && Some(keep) != replaced.as_ref());
+    app.message_keeps.insert(0, draft);
+    app.message_keeps.truncate(MESSAGE_KEEPS_MAX);
+    let count = app.message_keeps.len();
+    app.save_message_keeps();
+    app.set_hint(format!("kept ({count}) · ↑ recalls"), HintLevel::Ok);
+}
+
+/// `↑` (older) / `↓` (newer) through `App::message_keeps`, shell-history
+/// style: `↓` past the newest keep restores the draft browsing started from.
+fn composer_browse_keeps(app: &mut App, older: bool) {
+    let Some(composer) = app.collaboration_composer.as_mut() else {
+        return;
+    };
+    if app.message_keeps.is_empty() {
+        app.set_hint("no kept messages · Ctrl-K keeps a draft", HintLevel::Warn);
+        return;
+    }
+    let next = match (composer.keep_cursor, older) {
+        (None, true) => {
+            composer.keep_live_draft = composer.input.clone();
+            Some(0)
+        }
+        (Some(i), true) => Some((i + 1).min(app.message_keeps.len() - 1)),
+        (Some(0), false) => None,
+        (Some(i), false) => Some(i - 1),
+        (None, false) => return,
+    };
+    composer.keep_cursor = next;
+    match next {
+        Some(i) => {
+            let keep = app.message_keeps[i].clone();
+            composer.input.clone_from(&keep);
+            composer.recalled_keep = Some(keep);
+        }
+        None => {
+            composer.input = std::mem::take(&mut composer.keep_live_draft);
+            composer.recalled_keep = None;
+        }
+    }
+    composer.cursor = composer.input.chars().count();
+}
+
 /// Resolve Enter inside the composer.
 ///
 /// `just send` bypasses the mailbox entirely: the text goes into the pane
@@ -12768,6 +12880,14 @@ fn composer_submit_action(app: &mut App) -> Action {
         .is_none_or(|composer| composer.input.trim().is_empty());
     if empty {
         return Action::CancelCollaborationComposer;
+    }
+    if let Some(recalled) = app
+        .collaboration_composer
+        .as_mut()
+        .and_then(|composer| composer.recalled_keep.take())
+    {
+        app.message_keeps.retain(|keep| *keep != recalled);
+        app.save_message_keeps();
     }
     match app.collaboration_composer.take() {
         Some(CollaborationComposer {
@@ -13054,7 +13174,24 @@ fn handle_collaboration_composer_event(
         .collaboration_composer
         .as_mut()
         .is_some_and(|composer| std::mem::take(&mut composer.esc_armed));
+    if !matches!(code, KeyCode::Up | KeyCode::Down) {
+        if let Some(composer) = app.collaboration_composer.as_mut() {
+            composer.keep_cursor = None;
+        }
+    }
     match code {
+        KeyCode::Char('k') if modifiers.contains(KeyModifiers::CONTROL) => {
+            composer_keep_draft(app);
+            Action::None
+        }
+        KeyCode::Up => {
+            composer_browse_keeps(app, true);
+            Action::None
+        }
+        KeyCode::Down => {
+            composer_browse_keeps(app, false);
+            Action::None
+        }
         KeyCode::Esc
             if !esc_armed
                 && app
@@ -20496,6 +20633,16 @@ fn render_collaboration_composer_footer(
     spans.extend([
         Span::styled(" / ", theme.key_badge()),
         Span::raw("skills  "),
+        Span::styled(" ^K ", theme.key_badge()),
+        Span::raw("keep  "),
+    ]);
+    if !app.message_keeps.is_empty() {
+        spans.extend([
+            Span::styled(" ↑/↓ ", theme.key_badge()),
+            Span::raw(format!("kept ({})  ", app.message_keeps.len())),
+        ]);
+    }
+    spans.extend([
         Span::styled(" Esc/empty ⌫ ", theme.key_badge()),
         Span::raw("cancel"),
     ]);
@@ -24722,6 +24869,45 @@ mod tests {
             handle_collaboration_composer_event(KeyCode::Backspace, KeyModifiers::NONE, &mut app),
             Action::CancelCollaborationComposer
         ));
+    }
+
+    #[test]
+    fn ctrl_k_keeps_drafts_and_arrows_recall_them() {
+        let mut app = collaboration_watch_app();
+        open_watch_collaboration_composer(&mut app);
+        let key = |app: &mut App, code, modifiers| {
+            handle_collaboration_composer_event(code, modifiers, app);
+        };
+        let input = |app: &App| app.collaboration_composer.as_ref().unwrap().input.clone();
+        for c in "first".chars() {
+            key(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        key(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        for c in "second".chars() {
+            key(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        key(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert_eq!(app.message_keeps, vec!["second", "first"]);
+        assert_eq!(input(&app), "");
+
+        // Keeps survive the composer: a fresh one recalls them.
+        app.collaboration_composer = None;
+        open_watch_collaboration_composer(&mut app);
+        key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+        key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(input(&app), "second");
+        key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(input(&app), "first");
+        key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(input(&app), "first");
+        key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(input(&app), "x", "down past the newest restores the draft");
+
+        // Sending a recalled keep takes it off the list.
+        key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        composer_submit_action(&mut app);
+        assert_eq!(app.message_keeps, vec!["first"]);
     }
 
     #[test]
