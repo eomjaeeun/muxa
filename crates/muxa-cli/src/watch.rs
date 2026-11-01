@@ -3629,13 +3629,24 @@ impl CollaborationComposer {
         self.cursor = target;
     }
 
+    /// `Cmd+Backspace`: delete back to the start of the current line, not
+    /// the whole draft. At a line start it eats the preceding newline, so
+    /// repeated presses keep clearing line by line.
     fn delete_to_home(&mut self) {
         if self.cursor == 0 {
             return;
         }
-        let end = char_to_byte_idx(&self.input, self.cursor);
-        self.input.replace_range(0..end, "");
-        self.cursor = 0;
+        let chars: Vec<char> = self.input.chars().collect();
+        let cursor = self.cursor.min(chars.len());
+        let line_start = chars[..cursor]
+            .iter()
+            .rposition(|&c| c == '\n')
+            .map_or(0, |idx| idx + 1);
+        let target = if line_start == cursor { cursor - 1 } else { line_start };
+        let start = char_to_byte_idx(&self.input, target);
+        let end = char_to_byte_idx(&self.input, cursor);
+        self.input.replace_range(start..end, "");
+        self.cursor = target;
     }
 }
 
@@ -24950,6 +24961,28 @@ mod tests {
             .join("\n");
         assert!(screen.contains("skill add/update"));
         assert!(screen.contains("keeps kind/mode/ask permissions"));
+    }
+
+    #[test]
+    fn cmd_backspace_in_the_message_composer_deletes_only_the_current_line() {
+        let mut app = collaboration_watch_app();
+        open_watch_collaboration_composer(&mut app);
+        let composer = app.collaboration_composer.as_mut().unwrap();
+        composer.input = "first\nsecond".to_string();
+        composer.cursor = composer.input.chars().count();
+
+        handle_collaboration_composer_event(KeyCode::Char('u'), KeyModifiers::CONTROL, &mut app);
+        let composer = app.collaboration_composer.as_ref().unwrap();
+        assert_eq!(composer.input, "first\n");
+        assert_eq!(composer.cursor, 6);
+
+        handle_collaboration_composer_event(KeyCode::Char('u'), KeyModifiers::CONTROL, &mut app);
+        let composer = app.collaboration_composer.as_ref().unwrap();
+        assert_eq!(composer.input, "first");
+        assert_eq!(composer.cursor, 5);
+
+        handle_collaboration_composer_event(KeyCode::Char('u'), KeyModifiers::CONTROL, &mut app);
+        assert!(app.collaboration_composer.as_ref().unwrap().input.is_empty());
     }
 
     #[test]
