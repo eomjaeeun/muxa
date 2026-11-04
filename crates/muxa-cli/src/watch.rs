@@ -18839,6 +18839,7 @@ fn node_marked_count(node: TopologyNodeRef<'_>, marked: &HashSet<String>) -> usi
 fn tree_state_cell(
     target: &TreeTarget,
     node: TopologyNodeRef<'_>,
+    selected: bool,
     unread: &HashSet<String>,
     theme: WatchThemeSpec,
     spin: Spinner,
@@ -18848,8 +18849,10 @@ fn tree_state_cell(
     // common session -> window -> pane shape into three identical markers.
     // Keep the hierarchy selectable, but let the deepest visible owner carry
     // the status. Collapsed parents and real branch points still need their
-    // aggregate because it adds information not otherwise visible.
-    if tree_state_is_redundant(target, node) {
+    // aggregate because it adds information not otherwise visible. The
+    // cursor row is the exception: selecting a row auto-expands it, so
+    // hiding it there left the row being looked at without a state.
+    if !selected && tree_state_is_redundant(target, node) {
         return Text::default();
     }
     let states = tree_node_states(node);
@@ -19330,9 +19333,11 @@ fn render_work_table(f: &mut Frame, area: Rect, app: &mut App, targets: &[TreeTa
         .iter()
         .map(|session| (session.key.clone(), session.name.clone()))
         .collect();
+    let selected = app.table_state.selected();
     let rows: Vec<Row> = targets
         .iter()
-        .filter_map(|target| {
+        .enumerate()
+        .filter_map(|(index, target)| {
             let node = app.topology.find(&target.key)?;
             let TopologyNodeRef::Window(window) = node else {
                 return None;
@@ -19341,7 +19346,14 @@ fn render_work_table(f: &mut Frame, area: Rect, app: &mut App, targets: &[TreeTa
                 .iter()
                 .map(|column| match column {
                     WorkTableColumn::State => {
-                        Cell::from(tree_state_cell(target, node, &HashSet::new(), theme, spin))
+                        Cell::from(tree_state_cell(
+                            target,
+                            node,
+                            selected == Some(index),
+                            &HashSet::new(),
+                            theme,
+                            spin,
+                        ))
                     }
                     WorkTableColumn::Work => Cell::from(window.name.clone()),
                     WorkTableColumn::Workspace => Cell::from(
@@ -19456,15 +19468,24 @@ fn render_topology_table(
         .len();
     let unread = app.unread_sessions();
     let marked = app.marked_panes();
+    let selected = app.table_state.selected();
     let rows: Vec<Row> = targets
         .iter()
-        .filter_map(|target| {
+        .enumerate()
+        .filter_map(|(index, target)| {
             let node = app.topology.find(&target.key)?;
             let cells = columns
                 .iter()
                 .map(|column| match column {
                     TopologyTableColumn::State => {
-                        Cell::from(tree_state_cell(target, node, &unread, theme, spin))
+                        Cell::from(tree_state_cell(
+                            target,
+                            node,
+                            selected == Some(index),
+                            &unread,
+                            theme,
+                            spin,
+                        ))
                     }
                     TopologyTableColumn::Node => Cell::from(tree_node_label(
                         target,
@@ -22876,11 +22897,17 @@ mod tests {
             .iter()
             .map(|target| {
                 let node = app.topology.find(&target.key).unwrap();
-                tree_state_cell(target, node, &HashSet::new(), theme, Spinner::OFF)
+                tree_state_cell(target, node, false, &HashSet::new(), theme, Spinner::OFF)
             })
             .collect::<Vec<_>>();
         assert!(state_cells[0].lines.is_empty());
         assert!(!state_cells[1].lines.is_empty());
+
+        // The cursor row keeps its state even when it would be redundant.
+        let node = app.topology.find(&targets[0].key).unwrap();
+        let selected_cell =
+            tree_state_cell(&targets[0], node, true, &HashSet::new(), theme, Spinner::OFF);
+        assert!(!selected_cell.lines.is_empty());
     }
 
     #[test]
