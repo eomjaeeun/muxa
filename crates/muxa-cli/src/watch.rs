@@ -3642,7 +3642,11 @@ impl CollaborationComposer {
             .iter()
             .rposition(|&c| c == '\n')
             .map_or(0, |idx| idx + 1);
-        let target = if line_start == cursor { cursor - 1 } else { line_start };
+        let target = if line_start == cursor {
+            cursor - 1
+        } else {
+            line_start
+        };
         let start = char_to_byte_idx(&self.input, target);
         let end = char_to_byte_idx(&self.input, cursor);
         self.input.replace_range(start..end, "");
@@ -6249,7 +6253,10 @@ impl App {
             .as_deref()
             .map(|path| persist_message_keeps(path, &self.message_keeps))
         {
-            self.set_hint(format!("message keep save failed: {error}"), HintLevel::Warn);
+            self.set_hint(
+                format!("message keep save failed: {error}"),
+                HintLevel::Warn,
+            );
         }
     }
 
@@ -15105,8 +15112,11 @@ fn render_collaboration_composer(f: &mut Frame, area: Rect, app: &App) {
         .border_type(theme.border_type)
         .title(title);
     let inner = block.inner(area);
-    let (rows, (cursor_row, cursor_col)) =
-        wrap_composer_input(&composer.input, composer.cursor, composer_text_width(area.width));
+    let (rows, (cursor_row, cursor_col)) = wrap_composer_input(
+        &composer.input,
+        composer.cursor,
+        composer_text_width(area.width),
+    );
     let height = usize::from(inner.height.max(1));
     let scroll = (cursor_row + 1).saturating_sub(height);
     let lines: Vec<Line> = rows
@@ -15143,11 +15153,7 @@ fn composer_text_width(width: u16) -> usize {
 /// and soft-wrapping long lines. Returns the rows and the cursor's
 /// `(row, col)`; a cursor sitting exactly at a full row's end moves to the
 /// start of the next row, so it always lands inside the text area.
-fn wrap_composer_input(
-    input: &str,
-    cursor: usize,
-    width: usize,
-) -> (Vec<String>, (usize, usize)) {
+fn wrap_composer_input(input: &str, cursor: usize, width: usize) -> (Vec<String>, (usize, usize)) {
     use unicode_width::UnicodeWidthChar;
 
     let mut rows = vec![String::new()];
@@ -18837,24 +18843,11 @@ fn node_marked_count(node: TopologyNodeRef<'_>, marked: &HashSet<String>) -> usi
 }
 
 fn tree_state_cell(
-    target: &TreeTarget,
     node: TopologyNodeRef<'_>,
-    selected: bool,
     unread: &HashSet<String>,
     theme: WatchThemeSpec,
     spin: Spinner,
 ) -> Text<'static> {
-    // An expanded parent with exactly one child rolls up the exact same state
-    // set as the row immediately below it. Leaving both visible turns the
-    // common session -> window -> pane shape into three identical markers.
-    // Keep the hierarchy selectable, but let the deepest visible owner carry
-    // the status. Collapsed parents and real branch points still need their
-    // aggregate because it adds information not otherwise visible. The
-    // cursor row is the exception: selecting a row auto-expands it, so
-    // hiding it there left the row being looked at without a state.
-    if !selected && tree_state_is_redundant(target, node) {
-        return Text::default();
-    }
     let states = tree_node_states(node);
     if states.is_empty() {
         return Text::from(Span::styled(
@@ -18868,20 +18861,6 @@ fn tree_state_cell(
         theme,
         spin,
     )))
-}
-
-fn tree_state_is_redundant(target: &TreeTarget, node: TopologyNodeRef<'_>) -> bool {
-    if !target.expanded {
-        return false;
-    }
-    match node {
-        TopologyNodeRef::Session(session) => target_window(target, node).map_or_else(
-            || session.windows.len() == 1,
-            |window| window.panes.len() == 1,
-        ),
-        TopologyNodeRef::Window(window) => window.panes.len() == 1,
-        TopologyNodeRef::Pane(_) => false,
-    }
 }
 
 /// What to call a pane in the tree, after its id.
@@ -19333,11 +19312,9 @@ fn render_work_table(f: &mut Frame, area: Rect, app: &mut App, targets: &[TreeTa
         .iter()
         .map(|session| (session.key.clone(), session.name.clone()))
         .collect();
-    let selected = app.table_state.selected();
     let rows: Vec<Row> = targets
         .iter()
-        .enumerate()
-        .filter_map(|(index, target)| {
+        .filter_map(|target| {
             let node = app.topology.find(&target.key)?;
             let TopologyNodeRef::Window(window) = node else {
                 return None;
@@ -19346,14 +19323,7 @@ fn render_work_table(f: &mut Frame, area: Rect, app: &mut App, targets: &[TreeTa
                 .iter()
                 .map(|column| match column {
                     WorkTableColumn::State => {
-                        Cell::from(tree_state_cell(
-                            target,
-                            node,
-                            selected == Some(index),
-                            &HashSet::new(),
-                            theme,
-                            spin,
-                        ))
+                        Cell::from(tree_state_cell(node, &HashSet::new(), theme, spin))
                     }
                     WorkTableColumn::Work => Cell::from(window.name.clone()),
                     WorkTableColumn::Workspace => Cell::from(
@@ -19468,24 +19438,15 @@ fn render_topology_table(
         .len();
     let unread = app.unread_sessions();
     let marked = app.marked_panes();
-    let selected = app.table_state.selected();
     let rows: Vec<Row> = targets
         .iter()
-        .enumerate()
-        .filter_map(|(index, target)| {
+        .filter_map(|target| {
             let node = app.topology.find(&target.key)?;
             let cells = columns
                 .iter()
                 .map(|column| match column {
                     TopologyTableColumn::State => {
-                        Cell::from(tree_state_cell(
-                            target,
-                            node,
-                            selected == Some(index),
-                            &unread,
-                            theme,
-                            spin,
-                        ))
+                        Cell::from(tree_state_cell(node, &unread, theme, spin))
                     }
                     TopologyTableColumn::Node => Cell::from(tree_node_label(
                         target,
@@ -22867,7 +22828,10 @@ mod tests {
     }
 
     #[test]
-    fn expanded_single_child_chain_shows_state_only_on_the_deepest_row() {
+    fn every_row_of_a_single_child_chain_keeps_its_state() {
+        // Selecting a row expands it, and the cursor walks session -> window
+        // -> pane, so a parent row must never blank out just because its only
+        // child shows the same state.
         let panes = vec![fake_topology_pane(
             "default", "$1", "muxa", "@1", "AUTH", 0, "%1", 0,
         )];
@@ -22883,56 +22847,12 @@ mod tests {
         let targets = app.tree_targets();
         assert_eq!(targets.len(), 2);
 
-        let redundant = targets
-            .iter()
-            .map(|target| {
-                let node = app.topology.find(&target.key).unwrap();
-                tree_state_is_redundant(target, node)
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(redundant, vec![true, false]);
-
         let theme = watch_theme(WatchTheme::default());
-        let state_cells = targets
-            .iter()
-            .map(|target| {
-                let node = app.topology.find(&target.key).unwrap();
-                tree_state_cell(target, node, false, &HashSet::new(), theme, Spinner::OFF)
-            })
-            .collect::<Vec<_>>();
-        assert!(state_cells[0].lines.is_empty());
-        assert!(!state_cells[1].lines.is_empty());
-
-        // The cursor row keeps its state even when it would be redundant.
-        let node = app.topology.find(&targets[0].key).unwrap();
-        let selected_cell =
-            tree_state_cell(&targets[0], node, true, &HashSet::new(), theme, Spinner::OFF);
-        assert!(!selected_cell.lines.is_empty());
-    }
-
-    #[test]
-    fn collapsed_parents_and_branch_points_keep_aggregate_state() {
-        let panes = vec![
-            fake_topology_pane("default", "$1", "muxa", "@1", "AUTH", 0, "%1", 0),
-            fake_topology_pane("default", "$1", "muxa", "@1", "AUTH", 0, "%2", 1),
-        ];
-        let agents = vec![
-            topology_agent("agent-1", "%1", "default", AgentState::Working, "one", 1),
-            topology_agent("agent-2", "%2", "default", AgentState::Idle, "two", 2),
-        ];
-
-        let session_app = topology_watch(WatchView::Session, agents.clone(), panes.clone());
-        let session_target = &session_app.tree_targets()[0];
-        let session = session_app.topology.find(&session_target.key).unwrap();
-        assert!(!tree_state_is_redundant(session_target, session));
-
-        let pane_app = topology_watch(WatchView::Pane, agents, panes);
-        let targets = pane_app.tree_targets();
-        let session = pane_app.topology.find(&targets[0].key).unwrap();
-        // The session and its only window are one visual row. Its two pane
-        // children form a real branch, so the compacted parent keeps the
-        // aggregate marker.
-        assert!(!tree_state_is_redundant(&targets[0], session));
+        for target in &targets {
+            let node = app.topology.find(&target.key).unwrap();
+            let cell = tree_state_cell(node, &HashSet::new(), theme, Spinner::OFF);
+            assert!(!cell.lines.is_empty());
+        }
     }
 
     #[test]
@@ -25009,7 +24929,12 @@ mod tests {
         assert_eq!(composer.cursor, 5);
 
         handle_collaboration_composer_event(KeyCode::Char('u'), KeyModifiers::CONTROL, &mut app);
-        assert!(app.collaboration_composer.as_ref().unwrap().input.is_empty());
+        assert!(app
+            .collaboration_composer
+            .as_ref()
+            .unwrap()
+            .input
+            .is_empty());
     }
 
     #[test]
