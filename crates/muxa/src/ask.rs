@@ -670,12 +670,46 @@ impl AskStore {
         let before = entries.len();
         entries.retain(|entry| entry.status == AskStatus::Running);
         let removed = before.saturating_sub(entries.len());
+        self.prune_empty_conversations(&entries).await;
         drop(entries);
         self.persist().await;
         if removed > 0 {
             self.publish_change();
         }
         removed
+    }
+
+    /// Drop conversations that no remaining entry belongs to, called while
+    /// the caller holds `write_lock`. An agent whose active conversation goes
+    /// also loses its resume thread, so its next question starts fresh
+    /// instead of resuming a conversation the picker no longer shows.
+    async fn prune_empty_conversations(&self, entries: &[AskEntry]) {
+        let live: std::collections::HashSet<&str> = entries
+            .iter()
+            .filter_map(|entry| entry.conversation_id.as_deref())
+            .collect();
+        let mut conversations = self.conversations.write().await;
+        let gone: std::collections::HashSet<String> = conversations
+            .iter()
+            .filter(|conversation| !live.contains(conversation.id.as_str()))
+            .map(|conversation| conversation.id.clone())
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        conversations.retain(|conversation| !gone.contains(&conversation.id));
+        drop(conversations);
+        let mut active = self.active_conversations.write().await;
+        let orphaned: Vec<String> = active
+            .iter()
+            .filter(|(_, id)| gone.contains(*id))
+            .map(|(agent, _)| agent.clone())
+            .collect();
+        let mut threads = self.threads.write().await;
+        for agent in orphaned {
+            active.remove(&agent);
+            threads.remove(&agent);
+        }
     }
 
     /// Remove one completed history entry by id. Running entries are protected
@@ -691,6 +725,7 @@ impl AskStore {
             return false;
         };
         entries.remove(index);
+        self.prune_empty_conversations(&entries).await;
         drop(entries);
         self.persist().await;
         self.publish_change();
@@ -3329,6 +3364,71 @@ mod tests {
             store.threads.read().await.get("claude").map(String::as_str),
             Some("c-1")
         );
+    }
+
+    #[tokio::test]
+    async fn emptied_conversations_are_removed_with_their_last_entry() {
+        let store = AskStore::in_memory(AskOptions::default());
+        let now = OffsetDateTime::now_utc();
+        let conversation = |id: &str| AskConversation {
+            id: id.into(),
+            title: id.into(),
+            agent: "claude".into(),
+            agent_session_id: Some(format!("{id}-session")),
+            created_at: now,
+            updated_at: now,
+        };
+        let entry = |id: &str, conversation_id: &str| AskEntry {
+            id: id.into(),
+            conversation_id: Some(conversation_id.into()),
+            prompt: id.into(),
+            answer: String::new(),
+            status: AskStatus::Answered,
+            agent: "claude".into(),
+            agent_session_id: None,
+            cwd: "/tmp".into(),
+            asked_at: now,
+            answered_at: Some(now),
+            cost_usd: None,
+            error: None,
+        };
+        *store.conversations.write().await = vec![conversation("keep"), conversation("drop")];
+        *store.entries.write().await =
+            vec![entry("a", "keep"), entry("b", "keep"), entry("c", "drop")];
+        store
+            .active_conversations
+            .write()
+            .await
+            .insert("claude".into(), "drop".into());
+        store
+            .threads
+            .write()
+            .await
+            .insert("claude".into(), "drop-session".into());
+
+        assert!(store.delete_history_entry("c").await);
+        let ids: Vec<String> = store
+            .list_conversations()
+            .await
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(ids, vec!["keep".to_string()]);
+        // The deleted conversation was active, so the next ask starts fresh.
+        assert!(store
+            .active_conversations
+            .read()
+            .await
+            .get("claude")
+            .is_none());
+        assert!(store.threads.read().await.get("claude").is_none());
+
+        // Removing one of two entries keeps the conversation.
+        assert!(store.delete_history_entry("a").await);
+        assert_eq!(store.list_conversations().await.len(), 1);
+
+        assert_eq!(store.clear_history().await, 1);
+        assert!(store.list_conversations().await.is_empty());
     }
 
     #[tokio::test]

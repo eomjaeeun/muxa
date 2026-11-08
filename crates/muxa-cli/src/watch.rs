@@ -1954,7 +1954,7 @@ pub(crate) fn help_overlay_text() -> Vec<&'static str> {
         // clipped by the terminal, so a row added here pushes the last
         // binding off a short screen.
         "  C/n/w/R/p/P    shell window / agent pane / work up / rename / keepalive start·list",
-        "  a/A · Ctrl-E/n ask / conversations · new mode/draft · Enter read · d/D delete",
+        "  a/A · ⇧Tab/n ask / conversations · new mode/draft · Enter read · d/D delete",
         "",
         "Commands & inspection",
         "  :              command palette (Tab completes)",
@@ -9166,7 +9166,7 @@ pub async fn run(
                             Err(e) => {
                                 app.set_hint(format!("ask failed: {e}"), HintLevel::Err);
                                 // Busy conversations are the common reason to
-                                // retry as new. Keep the exact draft so Ctrl-E
+                                // retry as new. Keep the exact draft so Shift+Tab
                                 // and Enter can do that without retyping it.
                                 app.ask_composer = Some(ask);
                             }
@@ -12231,11 +12231,13 @@ fn handle_ask_composer_event(code: KeyCode, modifiers: KeyModifiers, app: &mut A
         // Deciding who to ask belongs here, next to the question — the
         // composer title names the agent, so Tab changes what the title
         // says before Enter commits to it.
-        KeyCode::Tab | KeyCode::BackTab => Action::CycleAskAgent,
+        KeyCode::Tab => Action::CycleAskAgent,
         // Mode only: no conversation is created until a non-empty draft is
         // submitted. This makes cancelling harmless and lets a busy draft be
-        // retried independently without losing its text.
-        KeyCode::Char('e') if modifiers.contains(KeyModifiers::CONTROL) => {
+        // retried independently without losing its text. Shift+Tab, not
+        // Ctrl-E: macOS terminals send Ctrl-E for Cmd+Right, which belongs to
+        // the shared line editing in `spawn_edit_text`.
+        KeyCode::BackTab => {
             ask.new_conversation = !ask.new_conversation;
             Action::None
         }
@@ -12330,7 +12332,7 @@ fn handle_ask_panel_event(code: KeyCode, app: &mut App) -> Action {
             } else {
                 Action::AskConfirm(ConfirmPopup {
                     message: format!(
-                        "Clear all {completed} completed ask history entr{}? Running asks and conversation threads will be kept.",
+                        "Clear all {completed} completed ask history entr{}? Running asks are kept; conversations left empty are removed.",
                         if completed == 1 { "y" } else { "ies" }
                     ),
                     on_confirm: ConfirmAction::ClearAskHistory,
@@ -12542,8 +12544,37 @@ fn handle_spawn_event(code: KeyCode, modifiers: KeyModifiers, app: &mut App) -> 
 
 /// UTF-8-safe single-line editing shared by the spawn form's text fields.
 fn spawn_edit_text(code: KeyCode, modifiers: KeyModifiers, text: &mut String, cursor: &mut usize) {
+    let control = modifiers.contains(KeyModifiers::CONTROL);
+    let alt = modifiers.contains(KeyModifiers::ALT);
+    // The same macOS chords the message composer binds: the terminal turns
+    // Cmd+Left/Right/Backspace into Ctrl-A/E/U and Opt+Left/Right/Backspace
+    // into Alt-b/f and Ctrl-W.
     match code {
-        KeyCode::Char(c) if !modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Char('a') if control => *cursor = text_line_start(text, *cursor),
+        KeyCode::Char('e') if control => *cursor = text_line_end(text, *cursor),
+        KeyCode::Char('u') if control => {
+            let line_start = text_line_start(text, *cursor);
+            // At a line start, eat the newline so repeats keep going up.
+            let target = if line_start == *cursor {
+                cursor.saturating_sub(1)
+            } else {
+                line_start
+            };
+            delete_text_range(text, cursor, target);
+        }
+        KeyCode::Char('w') if control => {
+            let target = text_prev_word_boundary(text, *cursor);
+            delete_text_range(text, cursor, target);
+        }
+        KeyCode::Backspace if control || alt => {
+            let target = text_prev_word_boundary(text, *cursor);
+            delete_text_range(text, cursor, target);
+        }
+        KeyCode::Char('b') if alt => *cursor = text_prev_word_boundary(text, *cursor),
+        KeyCode::Char('f') if alt => *cursor = text_next_word_boundary(text, *cursor),
+        KeyCode::Left if control || alt => *cursor = text_prev_word_boundary(text, *cursor),
+        KeyCode::Right if control || alt => *cursor = text_next_word_boundary(text, *cursor),
+        KeyCode::Char(c) if !control && !alt => {
             let idx = char_to_byte_idx(text, *cursor);
             text.insert(idx, c);
             *cursor += 1;
@@ -12560,6 +12591,59 @@ fn spawn_edit_text(code: KeyCode, modifiers: KeyModifiers, text: &mut String, cu
         KeyCode::End => *cursor = text.chars().count(),
         _ => {}
     }
+}
+
+fn text_line_start(text: &str, cursor: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let cursor = cursor.min(chars.len());
+    chars[..cursor]
+        .iter()
+        .rposition(|&c| c == '\n')
+        .map_or(0, |idx| idx + 1)
+}
+
+fn text_line_end(text: &str, cursor: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let cursor = cursor.min(chars.len());
+    chars[cursor..]
+        .iter()
+        .position(|&c| c == '\n')
+        .map_or(chars.len(), |offset| cursor + offset)
+}
+
+fn text_prev_word_boundary(text: &str, cursor: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut idx = cursor.min(chars.len());
+    while idx > 0 && chars[idx - 1].is_whitespace() {
+        idx -= 1;
+    }
+    while idx > 0 && !chars[idx - 1].is_whitespace() {
+        idx -= 1;
+    }
+    idx
+}
+
+fn text_next_word_boundary(text: &str, cursor: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut idx = cursor.min(chars.len());
+    while idx < chars.len() && chars[idx].is_whitespace() {
+        idx += 1;
+    }
+    while idx < chars.len() && !chars[idx].is_whitespace() {
+        idx += 1;
+    }
+    idx
+}
+
+/// Delete from `target` (at or before the cursor) up to the cursor.
+fn delete_text_range(text: &mut String, cursor: &mut usize, target: usize) {
+    if target >= *cursor {
+        return;
+    }
+    let start = char_to_byte_idx(text, target);
+    let end = char_to_byte_idx(text, *cursor);
+    text.replace_range(start..end, "");
+    *cursor = target;
 }
 
 /// The `p` popup: digits only, Enter submits, Esc cancels, and an empty
@@ -20512,7 +20596,7 @@ fn render_contextual_footer(f: &mut Frame, area: Rect, app: &App, theme: WatchTh
             }),
             Span::styled(" Tab ", theme.key_badge()),
             Span::raw("agent  "),
-            Span::styled(" Ctrl-E ", theme.key_badge()),
+            Span::styled(" ⇧Tab ", theme.key_badge()),
             Span::raw("new/continue  "),
             Span::styled(" Ctrl-V ", theme.key_badge()),
             Span::raw("paste  "),
@@ -24911,6 +24995,52 @@ mod tests {
     }
 
     #[test]
+    fn ask_composer_supports_the_macos_line_editing_chords() {
+        let mut app = collaboration_watch_app();
+        app.ask_composer = Some(AskComposer::default());
+        let set = |app: &mut App, text: &str, cursor: usize| {
+            let ask = app.ask_composer.as_mut().unwrap();
+            ask.input = text.to_string();
+            ask.cursor = cursor;
+        };
+        let get = |app: &App| {
+            let ask = app.ask_composer.as_ref().unwrap();
+            (ask.input.clone(), ask.cursor)
+        };
+
+        // Cmd+Left / Cmd+Right stay on the current line.
+        set(&mut app, "one two\nthree four", 13);
+        handle_ask_composer_event(KeyCode::Char('a'), KeyModifiers::CONTROL, &mut app);
+        assert_eq!(get(&app).1, 8);
+        handle_ask_composer_event(KeyCode::Char('e'), KeyModifiers::CONTROL, &mut app);
+        assert_eq!(get(&app).1, 18);
+        // Ctrl-E no longer flips the conversation mode; Shift+Tab does.
+        assert!(!app.ask_composer.as_ref().unwrap().new_conversation);
+        handle_ask_composer_event(KeyCode::BackTab, KeyModifiers::SHIFT, &mut app);
+        assert!(app.ask_composer.as_ref().unwrap().new_conversation);
+
+        // Opt+Left / Opt+Right move by word, both as Alt-b/f and as arrows.
+        handle_ask_composer_event(KeyCode::Char('b'), KeyModifiers::ALT, &mut app);
+        assert_eq!(get(&app).1, 14);
+        handle_ask_composer_event(KeyCode::Left, KeyModifiers::ALT, &mut app);
+        assert_eq!(get(&app).1, 8);
+        handle_ask_composer_event(KeyCode::Char('f'), KeyModifiers::ALT, &mut app);
+        assert_eq!(get(&app).1, 13);
+        assert_eq!(get(&app).0, "one two\nthree four");
+
+        // Opt+Backspace deletes a word, Cmd+Backspace the rest of the line.
+        set(&mut app, "one two\nthree four", 18);
+        handle_ask_composer_event(KeyCode::Char('w'), KeyModifiers::CONTROL, &mut app);
+        assert_eq!(get(&app), ("one two\nthree ".to_string(), 14));
+        handle_ask_composer_event(KeyCode::Char('u'), KeyModifiers::CONTROL, &mut app);
+        assert_eq!(get(&app), ("one two\n".to_string(), 8));
+        handle_ask_composer_event(KeyCode::Char('u'), KeyModifiers::CONTROL, &mut app);
+        assert_eq!(get(&app), ("one two".to_string(), 7));
+        handle_ask_composer_event(KeyCode::Backspace, KeyModifiers::ALT, &mut app);
+        assert_eq!(get(&app), ("one ".to_string(), 4));
+    }
+
+    #[test]
     fn cmd_backspace_in_the_message_composer_deletes_only_the_current_line() {
         let mut app = collaboration_watch_app();
         open_watch_collaboration_composer(&mut app);
@@ -25378,7 +25508,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_e_marks_the_draft_new_without_creating_or_discarding_it() {
+    fn shift_tab_marks_the_draft_new_without_creating_or_discarding_it() {
         let mut app = app_with_paneless_and_pane();
         app.ask_composer = Some(AskComposer {
             input: "independent question".into(),
@@ -25387,7 +25517,7 @@ mod tests {
         });
 
         let action = handle_event(
-            Event::Key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL)),
+            Event::Key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
             &mut app,
         );
 
@@ -25432,7 +25562,7 @@ mod tests {
         assert!(continued.contains("1/1 · Release checklist"), "{continued}");
 
         assert!(matches!(
-            handle_ask_composer_event(KeyCode::Char('e'), KeyModifiers::CONTROL, &mut app),
+            handle_ask_composer_event(KeyCode::BackTab, KeyModifiers::SHIFT, &mut app),
             Action::None
         ));
         let new = title_text(&app);
@@ -32361,7 +32491,7 @@ sort = ["state"]
         );
         assert!(body.contains("i / e          (in mailbox) claim inbox / reply"));
         assert!(body.contains(
-            "a/A · Ctrl-E/n ask / conversations · new mode/draft · Enter read · d/D delete"
+            "a/A · ⇧Tab/n ask / conversations · new mode/draft · Enter read · d/D delete"
         ));
         assert!(body.contains(
             "C/n/w/R/p/P    shell window / agent pane / work up / rename / keepalive start·list"
