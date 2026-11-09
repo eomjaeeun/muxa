@@ -660,15 +660,18 @@ impl AskStore {
         Ok(conversation)
     }
 
-    /// Remove completed history while preserving active asks and conversation
-    /// ids. A running child still needs its entry so [`Self::finish`] can
-    /// publish the answer when it exits; starting a fresh conversation remains
-    /// the separate responsibility of [`Self::reset_thread`].
-    pub async fn clear_history(&self) -> usize {
+    /// Remove completed history while preserving active asks. A running child
+    /// still needs its entry so [`Self::finish`] can publish the answer when
+    /// it exits. `conversation` limits the clear to that one conversation;
+    /// `None` clears every conversation's completed entries.
+    pub async fn clear_history(&self, conversation: Option<&str>) -> usize {
         let _guard = self.write_lock.lock().await;
         let mut entries = self.entries.write().await;
         let before = entries.len();
-        entries.retain(|entry| entry.status == AskStatus::Running);
+        entries.retain(|entry| {
+            entry.status == AskStatus::Running
+                || conversation.is_some_and(|id| entry.conversation_id.as_deref() != Some(id))
+        });
         let removed = before.saturating_sub(entries.len());
         self.prune_empty_conversations(&entries).await;
         drop(entries);
@@ -3356,7 +3359,7 @@ mod tests {
             entry("running", AskStatus::Running),
         ];
 
-        assert_eq!(store.clear_history().await, 2);
+        assert_eq!(store.clear_history(None).await, 2);
         let entries = store.list().await;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, "running");
@@ -3427,8 +3430,22 @@ mod tests {
         assert!(store.delete_history_entry("a").await);
         assert_eq!(store.list_conversations().await.len(), 1);
 
-        assert_eq!(store.clear_history().await, 1);
+        assert_eq!(store.clear_history(None).await, 1);
         assert!(store.list_conversations().await.is_empty());
+
+        // A scoped clear empties and removes only that conversation.
+        *store.conversations.write().await = vec![conversation("one"), conversation("two")];
+        *store.entries.write().await =
+            vec![entry("x", "one"), entry("y", "one"), entry("z", "two")];
+        assert_eq!(store.clear_history(Some("one")).await, 2);
+        let ids: Vec<String> = store
+            .list_conversations()
+            .await
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(ids, vec!["two".to_string()]);
+        assert_eq!(store.list().await.len(), 1);
     }
 
     #[tokio::test]

@@ -1198,7 +1198,9 @@ pub(crate) enum QuickAction {
 pub(crate) enum ConfirmAction {
     Quick(QuickAction),
     DeleteAskHistory(String),
-    ClearAskHistory,
+    /// Clear completed entries of one conversation, or of all of them when
+    /// the daemon predates conversations.
+    ClearAskHistory(Option<String>),
     DeleteMessageSkill(String),
 }
 
@@ -9399,22 +9401,24 @@ pub async fn run(
                                 });
                                 apply_outcome_to_app(&mut app, outcome);
                             }
-                            ConfirmAction::ClearAskHistory => match client.ask_clear().await {
-                                Ok(removed) => {
-                                    refresh_ask_entries(client, &mut app).await;
-                                    app.set_hint(
-                                        format!(
-                                            "cleared {removed} completed ask entr{}",
-                                            if removed == 1 { "y" } else { "ies" }
-                                        ),
-                                        HintLevel::Ok,
-                                    );
+                            ConfirmAction::ClearAskHistory(conversation) => {
+                                match client.ask_clear(conversation.as_deref()).await {
+                                    Ok(removed) => {
+                                        refresh_ask_entries(client, &mut app).await;
+                                        app.set_hint(
+                                            format!(
+                                                "cleared {removed} completed ask entr{}",
+                                                if removed == 1 { "y" } else { "ies" }
+                                            ),
+                                            HintLevel::Ok,
+                                        );
+                                    }
+                                    Err(error) => app.set_hint(
+                                        format!("ask history clear failed: {error}"),
+                                        HintLevel::Err,
+                                    ),
                                 }
-                                Err(error) => app.set_hint(
-                                    format!("ask history clear failed: {error}"),
-                                    HintLevel::Err,
-                                ),
-                            },
+                            }
                             ConfirmAction::DeleteAskHistory(id) => {
                                 match client.ask_delete(&id).await {
                                     Ok(true) => {
@@ -12317,10 +12321,15 @@ fn handle_ask_panel_event(code: KeyCode, app: &mut App) -> Action {
                 }),
             }
         }
+        // `D` clears the conversation on screen, not every conversation.
+        // Once its last entry goes the daemon drops the conversation itself.
         KeyCode::Char('D') => {
-            let completed = app
-                .ask_entries
-                .iter()
+            let conversation = app
+                .ask_conversations_available
+                .then(|| app.active_ask_conversation_id.clone())
+                .flatten();
+            let completed = visible_ask_entries(app)
+                .into_iter()
                 .filter(|entry| !is_ask_running(entry))
                 .count();
             if completed == 0 {
@@ -12332,10 +12341,11 @@ fn handle_ask_panel_event(code: KeyCode, app: &mut App) -> Action {
             } else {
                 Action::AskConfirm(ConfirmPopup {
                     message: format!(
-                        "Clear all {completed} completed ask history entr{}? Running asks are kept; conversations left empty are removed.",
-                        if completed == 1 { "y" } else { "ies" }
+                        "Clear all {completed} completed entr{} of this {}? Running asks are kept; an emptied conversation is removed.",
+                        if completed == 1 { "y" } else { "ies" },
+                        if conversation.is_some() { "conversation" } else { "history" }
                     ),
-                    on_confirm: ConfirmAction::ClearAskHistory,
+                    on_confirm: ConfirmAction::ClearAskHistory(conversation),
                 })
             }
         }
@@ -25875,7 +25885,7 @@ mod tests {
         let Action::AskConfirm(popup) = action else {
             panic!("D must open a confirmation, got {action:?}");
         };
-        assert_eq!(popup.on_confirm, ConfirmAction::ClearAskHistory);
+        assert_eq!(popup.on_confirm, ConfirmAction::ClearAskHistory(None));
         assert!(popup.message.contains("1 completed"));
         assert!(popup.message.contains("Running asks"));
     }

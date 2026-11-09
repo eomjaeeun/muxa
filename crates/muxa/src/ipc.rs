@@ -407,8 +407,12 @@ enum RequestBody {
     },
     /// Start a fresh conversation. History is untouched.
     AskReset {},
-    /// Remove completed ask history. Running asks and conversation ids stay.
-    AskClear {},
+    /// Remove completed ask history, of one conversation when
+    /// `conversation_id` is set. Running asks stay; emptied conversations go.
+    AskClear {
+        #[serde(default)]
+        conversation_id: Option<String>,
+    },
     /// Remove one completed ask history entry by opaque id.
     AskDelete {
         id: String,
@@ -3479,9 +3483,9 @@ async fn handle(
                     kind = "ask_reset";
                     Response::with_ask_conversation(ask.reset_thread().await)
                 }
-                RequestBody::AskClear {} => {
+                RequestBody::AskClear { conversation_id } => {
                     kind = "ask_clear";
-                    Response::with_pruned(ask.clear_history().await)
+                    Response::with_pruned(ask.clear_history(conversation_id.as_deref()).await)
                 }
                 RequestBody::AskDelete { id } => {
                     kind = "ask_delete";
@@ -5171,10 +5175,15 @@ impl Client {
         serde_json::from_value(resp["ask_conversation"].clone()).map_err(RuntimeError::Json)
     }
 
-    /// Delete completed ask history while leaving active work and the current
-    /// per-agent conversation ids intact. Returns the number removed.
-    pub async fn ask_clear(&self) -> Result<usize, RuntimeError> {
-        let req = serde_json::json!({ "protocol": PROTOCOL_VERSION, "kind": "ask_clear" });
+    /// Delete completed ask history — of one conversation when
+    /// `conversation_id` is set — leaving running asks intact. Returns the
+    /// number removed.
+    pub async fn ask_clear(&self, conversation_id: Option<&str>) -> Result<usize, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "ask_clear",
+            "conversation_id": conversation_id,
+        });
         let resp = self.call_checked(&req).await?;
         serde_json::from_value(resp["pruned"].clone()).map_err(RuntimeError::Json)
     }
