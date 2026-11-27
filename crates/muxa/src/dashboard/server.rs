@@ -2596,6 +2596,7 @@ mod tests {
             agent_session_id: agent_session_id.to_string(),
             pane: pane.to_string(),
             socket: Some("default".to_string()),
+            pane_pid: None,
             room: RoomId {
                 host: "tmux".to_string(),
                 socket: Some("default".to_string()),

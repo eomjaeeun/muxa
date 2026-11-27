@@ -286,6 +286,8 @@ pub struct Participant {
     pub pane: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_pid: Option<u32>,
     pub room: RoomId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmux_session_id: Option<String>,
@@ -321,6 +323,7 @@ impl Participant {
             agent_session_id: CONSOLE_SESSION_ID.to_string(),
             pane: CONSOLE_PANE.to_string(),
             socket: None,
+            pane_pid: None,
             room,
             tmux_session_id: None,
             tmux_session_name: None,
@@ -356,6 +359,8 @@ struct CollaborationIdentity {
     pane: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     socket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pane_pid: Option<u32>,
     agent_session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     alias: Option<String>,
@@ -1625,16 +1630,28 @@ impl CollaborationStore {
     pub async fn enrich_participants(&self, participants: &mut [Participant]) {
         let _transaction = self.transaction_lock.lock().await;
         let mut has_identity = vec![false; participants.len()];
+        let previous = self.identities.read().await.clone();
+        let mut backfilled = false;
         {
-            let identities = self.identities.read().await;
+            let mut identities = self.identities.write().await;
             for (index, participant) in participants.iter_mut().enumerate() {
                 if let Some(identity) = identities
                     .iter()
-                    .find(|identity| identity.matches(participant))
+                    .position(|identity| identity.matches(participant))
                 {
-                    apply_identity(participant, identity);
+                    if identities[identity].pane_pid.is_none() && participant.pane_pid.is_some() {
+                        identities[identity].pane_pid = participant.pane_pid;
+                        backfilled = true;
+                    }
+                    apply_identity(participant, &identities[identity]);
                     has_identity[index] = true;
                 }
+            }
+        }
+        if backfilled {
+            let current = self.identities.read().await.clone();
+            if self.persist_identities(&current).is_err() {
+                *self.identities.write().await = previous;
             }
         }
 
@@ -1714,6 +1731,7 @@ impl CollaborationStore {
                             || live_sessions.contains(&stored.agent_session_id)
                     });
                     identity.room.clone_from(&participant.room);
+                    identity.pane_pid = participant.pane_pid;
                     identity
                         .agent_session_id
                         .clone_from(&participant.agent_session_id);
@@ -1791,6 +1809,7 @@ impl CollaborationStore {
                 room: participants[index].room.clone(),
                 pane: participants[index].pane.clone(),
                 socket: participants[index].socket.clone(),
+                pane_pid: participants[index].pane_pid,
                 agent_session_id: participants[index].agent_session_id.clone(),
                 alias: Some(alias.clone()),
                 roles: Vec::new(),
@@ -1965,6 +1984,7 @@ impl CollaborationStore {
                     room: caller.room.clone(),
                     pane: caller.pane.clone(),
                     socket: caller.socket.clone(),
+                    pane_pid: caller.pane_pid,
                     agent_session_id: caller.agent_session_id.clone(),
                     alias: alias.clone(),
                     roles: roles.clone(),
@@ -2781,6 +2801,7 @@ pub fn participants_from(agents: &[Agent], panes: &[PaneInfo]) -> Vec<Participan
             agent_session_id: agent.session_id.clone(),
             pane: pane_id.clone(),
             socket: socket.clone(),
+            pane_pid: (pane.pane_pid != 0).then_some(pane.pane_pid),
             room: pane_room(pane_id, pane, socket.clone()),
             tmux_session_id: (!pane.session_id.is_empty()).then(|| pane.session_id.clone()),
             tmux_session_name: Some(pane.session.clone()),
@@ -3207,6 +3228,7 @@ fn pane_participant(pane: &PaneInfo, socket: Option<String>, row: Option<&Agent>
         agent_session_id: pending_session_id(&pane.pane_id, socket.as_deref()),
         pane: pane.pane_id.clone(),
         socket: socket.clone(),
+        pane_pid: None,
         room: pane_room(&pane.pane_id, pane, socket),
         tmux_session_id: (!pane.session_id.is_empty()).then(|| pane.session_id.clone()),
         tmux_session_name: Some(pane.session.clone()),
@@ -3336,6 +3358,8 @@ fn stale_pane_identity(
 ) -> bool {
     identity.pane == participant.pane
         && identity.socket == participant.socket
+        && identity.pane_pid.is_some()
+        && identity.pane_pid == participant.pane_pid
         && identity.agent_session_id != participant.agent_session_id
         && !live_sessions.contains(&identity.agent_session_id)
 }
@@ -3468,6 +3492,7 @@ mod tests {
             agent_session_id: session.into(),
             pane: pane.into(),
             socket: Some("default".into()),
+            pane_pid: None,
             room: RoomId {
                 host: "tmux".into(),
                 socket: Some("default".into()),
@@ -3481,6 +3506,13 @@ mod tests {
             alias: None,
             roles: Vec::new(),
             console: false,
+        }
+    }
+
+    fn participant_with_pid(pane: &str, session: &str, pane_pid: u32) -> Participant {
+        Participant {
+            pane_pid: Some(pane_pid),
+            ..participant(pane, session)
         }
     }
 
@@ -5600,7 +5632,7 @@ mod tests {
     async fn aliases_and_roles_route_only_to_live_exact_sessions() {
         let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
         let sender = participant("%1", "sender");
-        let reviewer = participant("%2", "reviewer-session");
+        let reviewer = participant_with_pid("%2", "reviewer-session", 2002);
         let second_reviewer = participant("%3", "second-reviewer-session");
         let live = vec![sender.clone(), reviewer.clone(), second_reviewer.clone()];
 
@@ -5667,7 +5699,7 @@ mod tests {
             Err(CollaborationError::AmbiguousTarget(_))
         ));
 
-        let mut replacement = vec![participant("%2", "replacement-session")];
+        let mut replacement = vec![participant_with_pid("%2", "replacement-session", 2002)];
         mailbox.enrich_participants(&mut replacement).await;
         assert_eq!(replacement[0].alias.as_deref(), Some("reviewer"));
         assert_eq!(replacement[0].roles, vec!["review", "rust"]);
@@ -5681,7 +5713,7 @@ mod tests {
             path: Some(path),
             ..CollaborationOptions::default()
         };
-        let original = participant("%4", "original-session");
+        let original = participant_with_pid("%4", "original-session", 4004);
         let mailbox = CollaborationStore::load(options.clone()).await.unwrap();
         mailbox
             .set_identity(
@@ -5694,7 +5726,10 @@ mod tests {
             .unwrap();
 
         let reloaded = CollaborationStore::load(options).await.unwrap();
-        let mut participants = vec![original, participant("%4", "replacement-session")];
+        let mut participants = vec![
+            original,
+            participant_with_pid("%4", "replacement-session", 4004),
+        ];
         reloaded.enrich_participants(&mut participants).await;
         assert_eq!(participants[0].alias.as_deref(), Some("builder"));
         assert_eq!(participants[0].roles, vec!["implementation"]);
@@ -5709,7 +5744,7 @@ mod tests {
             path: Some(path),
             ..CollaborationOptions::default()
         };
-        let original = participant("%4", "original-session");
+        let original = participant_with_pid("%4", "original-session", 4004);
         let mailbox = CollaborationStore::load(options.clone()).await.unwrap();
         mailbox
             .set_identity(
@@ -5721,7 +5756,7 @@ mod tests {
             .await
             .unwrap();
 
-        let mut replacement = vec![participant("%4", "replacement-session")];
+        let mut replacement = vec![participant_with_pid("%4", "replacement-session", 4004)];
         mailbox.enrich_participants(&mut replacement).await;
         assert_eq!(replacement[0].alias.as_deref(), Some("builder"));
         assert_eq!(replacement[0].roles, vec!["implementation"]);
@@ -5731,14 +5766,37 @@ mod tests {
         drop(identities);
 
         let reloaded = CollaborationStore::load(options).await.unwrap();
-        let mut replacement = vec![participant("%4", "replacement-session")];
+        let mut replacement = vec![participant_with_pid("%4", "replacement-session", 4004)];
         reloaded.enrich_participants(&mut replacement).await;
         assert_eq!(replacement[0].alias.as_deref(), Some("builder"));
         assert_eq!(replacement[0].roles, vec!["implementation"]);
     }
 
     #[tokio::test]
-    async fn pane_identity_does_not_migrate_when_old_session_is_live() {
+    async fn pane_identity_does_not_migrate_across_pane_pid_change() {
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let original = participant_with_pid("%4", "original-session", 4004);
+        mailbox
+            .set_identity(
+                &original,
+                std::slice::from_ref(&original),
+                Some("builder".into()),
+                vec!["implementation".into()],
+            )
+            .await
+            .unwrap();
+
+        let mut replacement = vec![Participant {
+            window_name: Some("replacement".into()),
+            ..participant_with_pid("%4", "replacement-session", 9004)
+        }];
+        mailbox.enrich_participants(&mut replacement).await;
+        assert_ne!(replacement[0].alias.as_deref(), Some("builder"));
+        assert!(replacement[0].roles.is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_pane_identity_without_pid_is_not_inherited() {
         let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
         let original = participant("%4", "original-session");
         mailbox
@@ -5750,7 +5808,73 @@ mod tests {
             )
             .await
             .unwrap();
-        let mut participants = vec![original, participant("%4", "replacement-session")];
+
+        let mut replacement = vec![participant_with_pid("%4", "replacement-session", 4004)];
+        mailbox.enrich_participants(&mut replacement).await;
+        assert_ne!(replacement[0].alias.as_deref(), Some("builder"));
+        assert!(replacement[0].roles.is_empty());
+    }
+
+    #[tokio::test]
+    async fn exact_identity_match_backfills_pane_pid_and_persists_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("collaboration.json");
+        let options = CollaborationOptions {
+            path: Some(path),
+            ..CollaborationOptions::default()
+        };
+        let legacy = participant("%4", "same-session");
+        let mailbox = CollaborationStore::load(options.clone()).await.unwrap();
+        mailbox
+            .set_identity(
+                &legacy,
+                std::slice::from_ref(&legacy),
+                Some("builder".into()),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+
+        let mut exact = vec![participant_with_pid("%4", "same-session", 4004)];
+        mailbox.enrich_participants(&mut exact).await;
+        assert_eq!(exact[0].alias.as_deref(), Some("builder"));
+
+        let reloaded = CollaborationStore::load(options).await.unwrap();
+        assert_eq!(reloaded.identities.read().await[0].pane_pid, Some(4004));
+    }
+
+    #[test]
+    fn identity_json_without_pane_pid_deserializes() {
+        let identity: CollaborationIdentity = serde_json::from_value(serde_json::json!({
+            "room": {"host": "tmux", "socket": "default", "window_id": "@1"},
+            "pane": "%4",
+            "socket": "default",
+            "agent_session_id": "session",
+            "alias": "builder",
+            "roles": [],
+            "updated_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(identity.pane_pid, None);
+    }
+
+    #[tokio::test]
+    async fn pane_identity_does_not_migrate_when_old_session_is_live() {
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let original = participant_with_pid("%4", "original-session", 4004);
+        mailbox
+            .set_identity(
+                &original,
+                std::slice::from_ref(&original),
+                Some("builder".into()),
+                vec!["implementation".into()],
+            )
+            .await
+            .unwrap();
+        let mut participants = vec![
+            original,
+            participant_with_pid("%4", "replacement-session", 4004),
+        ];
         mailbox.enrich_participants(&mut participants).await;
         assert_eq!(participants[0].alias.as_deref(), Some("builder"));
         assert!(participants[1].alias.is_none());
@@ -5759,7 +5883,7 @@ mod tests {
     #[tokio::test]
     async fn pane_identity_migration_skips_alias_answered_by_another_pane() {
         let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
-        let original = participant("%4", "original-session");
+        let original = participant_with_pid("%4", "original-session", 4004);
         mailbox
             .set_identity(
                 &original,
@@ -5773,7 +5897,10 @@ mod tests {
             alias: Some("BUILDER".into()),
             ..participant("%5", "occupied-session")
         };
-        let mut participants = vec![participant("%4", "replacement-session"), occupied];
+        let mut participants = vec![
+            participant_with_pid("%4", "replacement-session", 4004),
+            occupied,
+        ];
         mailbox.enrich_participants(&mut participants).await;
         assert!(participants[0].alias.is_none());
         assert!(participants[0].roles.is_empty());
@@ -6147,6 +6274,7 @@ mod tests {
                 room: original.room.clone(),
                 pane: original.pane.clone(),
                 socket: original.socket.clone(),
+                pane_pid: None,
                 agent_session_id: original.agent_session_id.clone(),
                 alias: Some("builder".into()),
                 roles: vec!["implementation".into()],

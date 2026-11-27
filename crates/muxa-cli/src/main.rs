@@ -4253,6 +4253,7 @@ mod tests {
             agent_session_id: format!("agent-{pane}"),
             pane: pane.to_string(),
             socket: Some("test".into()),
+            pane_pid: None,
             room: RoomId {
                 host: "local".into(),
                 socket: Some("test".into()),

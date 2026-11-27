@@ -701,6 +701,7 @@ mod tests {
             agent_session_id: session.into(),
             pane: pane.into(),
             socket: Some("default".into()),
+            pane_pid: None,
             room: muxa::collaboration::RoomId {
                 host: "host".into(),
                 socket: Some("default".into()),

@@ -24276,6 +24276,7 @@ mod tests {
             agent_session_id: session_id.into(),
             pane: pane.into(),
             socket: Some("default".into()),
+            pane_pid: None,
             room: RoomId {
                 host: "tmux".into(),
                 socket: Some("default".into()),
@@ -31833,6 +31834,7 @@ sort = ["state"]
             agent_session_id: format!("agent-{pane}"),
             pane: pane.into(),
             socket: Some("default".into()),
+            pane_pid: None,
             room: muxa::collaboration::RoomId {
                 host: "tmux".into(),
                 socket: Some("default".into()),

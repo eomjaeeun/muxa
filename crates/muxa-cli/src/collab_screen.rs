@@ -584,6 +584,7 @@ mod tests {
             agent_session_id: format!("session-{pane}"),
             pane: pane.into(),
             socket: Some("default".into()),
+            pane_pid: None,
             room: RoomId {
                 host: "tmux".into(),
                 socket: Some("default".into()),
