@@ -1611,10 +1611,10 @@ impl CollaborationStore {
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
-    /// Attach persisted aliases and roles only to the exact live agent
-    /// generation that registered them. A later process reusing the same pane
-    /// inherits no *self-registered* identity — it stays anonymous until it
-    /// registers its own.
+    /// Attach persisted aliases and roles to their exact live agent
+    /// generation. When that generation is gone, a later process in the same
+    /// pane inherits its identity; the row is migrated to the new session so
+    /// subsequent scans and daemon restarts see an ordinary exact match.
     ///
     /// What it does keep is whatever `participants_from` read off the pane's
     /// muxa options. That is a different kind of claim: the launcher's
@@ -1624,15 +1624,190 @@ impl CollaborationStore {
     /// absence leaves it standing.
     pub async fn enrich_participants(&self, participants: &mut [Participant]) {
         let _transaction = self.transaction_lock.lock().await;
-        let identities = self.identities.read().await;
-        for participant in participants {
-            if let Some(identity) = identities
-                .iter()
-                .find(|identity| identity.matches(participant))
-            {
-                participant.alias.clone_from(&identity.alias);
-                participant.roles.clone_from(&identity.roles);
+        let mut has_identity = vec![false; participants.len()];
+        {
+            let identities = self.identities.read().await;
+            for (index, participant) in participants.iter_mut().enumerate() {
+                if let Some(identity) = identities
+                    .iter()
+                    .find(|identity| identity.matches(participant))
+                {
+                    apply_identity(participant, identity);
+                    has_identity[index] = true;
+                }
             }
+        }
+
+        self.migrate_pane_identities(participants, &mut has_identity)
+            .await;
+        self.register_window_aliases(participants, &mut has_identity)
+            .await;
+    }
+
+    async fn migrate_pane_identities(
+        &self,
+        participants: &mut [Participant],
+        has_identity: &mut [bool],
+    ) {
+        let live_sessions: Vec<_> = participants
+            .iter()
+            .map(|participant| participant.agent_session_id.clone())
+            .collect();
+        let migration_indexes: Vec<_> = {
+            let identities = self.identities.read().await;
+            participants
+                .iter()
+                .enumerate()
+                .filter(|(index, participant)| !participant.console && !has_identity[*index])
+                .filter_map(|(index, participant)| {
+                    identities
+                        .iter()
+                        .filter(|identity| {
+                            stale_pane_identity(identity, participant, &live_sessions)
+                        })
+                        .max_by_key(|identity| identity.updated_at)
+                        .filter(|identity| {
+                            identity.alias.as_deref().is_none_or(|alias| {
+                                !participant_alias_in_use(alias, participant, participants)
+                            })
+                        })
+                        .map(|_| index)
+                })
+                .collect()
+        };
+
+        if !migration_indexes.is_empty() {
+            let previous = self.identities.read().await.clone();
+            let mut migrated = Vec::new();
+            {
+                let mut identities = self.identities.write().await;
+                for index in migration_indexes {
+                    let participant = &participants[index];
+                    let candidate = identities
+                        .iter()
+                        .filter(|identity| {
+                            stale_pane_identity(identity, participant, &live_sessions)
+                        })
+                        .max_by_key(|identity| identity.updated_at)
+                        .cloned();
+                    let Some(mut identity) = candidate else {
+                        continue;
+                    };
+                    if identity.alias.as_deref().is_some_and(|alias| {
+                        participant_alias_in_use(alias, participant, participants)
+                            || migrated.iter().any(
+                                |(other_index, other_identity): &(usize, CollaborationIdentity)| {
+                                    participants[*other_index].room == participant.room
+                                        && participants[*other_index].pane != participant.pane
+                                        && other_identity
+                                            .alias
+                                            .as_deref()
+                                            .is_some_and(|held| held.eq_ignore_ascii_case(alias))
+                                },
+                            )
+                    }) {
+                        continue;
+                    }
+                    identities.retain(|stored| {
+                        stored.pane != participant.pane
+                            || stored.socket != participant.socket
+                            || live_sessions.contains(&stored.agent_session_id)
+                    });
+                    identity.room.clone_from(&participant.room);
+                    identity
+                        .agent_session_id
+                        .clone_from(&participant.agent_session_id);
+                    identity.updated_at = OffsetDateTime::now_utc();
+                    identities.push(identity.clone());
+                    migrated.push((index, identity));
+                }
+            }
+            if !migrated.is_empty() {
+                let current = self.identities.read().await.clone();
+                if self.persist_identities(&current).is_err() {
+                    *self.identities.write().await = previous;
+                    // This participant had an inheritable identity. Keep it
+                    // un-enriched after the failed migration instead of
+                    // replacing that identity with a window-derived alias.
+                    for (index, _) in migrated {
+                        has_identity[index] = true;
+                    }
+                } else {
+                    for (index, identity) in migrated {
+                        apply_identity(&mut participants[index], &identity);
+                        has_identity[index] = true;
+                    }
+                    self.publish_change();
+                }
+            }
+        }
+    }
+
+    async fn register_window_aliases(
+        &self,
+        participants: &mut [Participant],
+        has_identity: &mut [bool],
+    ) {
+        for index in 0..participants.len() {
+            if participants[index].console
+                || has_identity[index]
+                || participants[index].alias.is_some()
+                || participants
+                    .iter()
+                    .filter(|other| other.room == participants[index].room)
+                    .count()
+                    != 1
+            {
+                continue;
+            }
+            let Some(window_name) = participants[index].window_name.clone() else {
+                continue;
+            };
+            let Some(alias) = normalize_alias(Some(window_name)).ok().flatten() else {
+                continue;
+            };
+            if generic_window_alias(&alias)
+                || alias.eq_ignore_ascii_case(default_agent_handle(participants[index].agent_kind))
+            {
+                continue;
+            }
+            let now = OffsetDateTime::now_utc();
+            let taken = self
+                .taken_handles(
+                    &participants[index].room,
+                    &participants[index].pane,
+                    participants,
+                    now,
+                )
+                .await;
+            let identities = self.identities.read().await;
+            let registered =
+                identity_alias_in_use(&identities, &participants[index], participants, &alias);
+            drop(identities);
+            if registered || taken.iter().any(|held| held.eq_ignore_ascii_case(&alias)) {
+                continue;
+            }
+            let identity = CollaborationIdentity {
+                room: participants[index].room.clone(),
+                pane: participants[index].pane.clone(),
+                socket: participants[index].socket.clone(),
+                agent_session_id: participants[index].agent_session_id.clone(),
+                alias: Some(alias.clone()),
+                roles: Vec::new(),
+                updated_at: now,
+            };
+            let previous = self.identities.read().await.clone();
+            self.identities.write().await.push(identity.clone());
+            let current = self.identities.read().await.clone();
+            if self.persist_identities(&current).is_err() {
+                *self.identities.write().await = previous;
+                continue;
+            }
+            self.reserve_identity_alias(&participants[index], Some(&alias), now)
+                .await;
+            apply_identity(&mut participants[index], &identity);
+            has_identity[index] = true;
+            self.publish_change();
         }
     }
 
@@ -1648,8 +1823,8 @@ impl CollaborationStore {
     ///
     /// What is unified is the moment of *issue*, not the lifetimes. A handle
     /// still lands on the pane option, where it outlives muxad and the agent
-    /// restarting in place, and a registered identity still belongs to one
-    /// agent session and dies with it.
+    /// restarting in place, while a registered identity follows the pane when
+    /// its old agent session is no longer live.
     pub async fn issue_handle(
         &self,
         room: &RoomId,
@@ -1777,17 +1952,8 @@ impl CollaborationStore {
                 // Both, rather than the seeded alias alone, because a caller
                 // is not required to hand us enriched participants; the
                 // store is always current.
-                let registered = identities.iter().any(|identity| {
-                    identity.room == caller.room
-                        && identity
-                            .alias
-                            .as_deref()
-                            .is_some_and(|held| held.eq_ignore_ascii_case(alias))
-                        && !identity.matches(caller)
-                        && live_participants
-                            .iter()
-                            .any(|participant| identity.matches(participant))
-                });
+                let registered =
+                    identity_alias_in_use(&identities, caller, live_participants, alias);
                 let answered_to = reserved.iter().any(|held| held.eq_ignore_ascii_case(alias));
                 if registered || answered_to {
                     return Err(CollaborationError::AliasInUse(alias.to_string()));
@@ -1814,23 +1980,32 @@ impl CollaborationStore {
         // Reserve it too. `enrich_participants` will carry this alias into
         // the next scan, but a mint asking in between would not see it, which
         // is the identity-then-mint ordering that made `@codex` ambiguous.
-        {
-            let mut reservations = self.reservations.write().await;
-            reservations.retain(|held| !(held.pane == caller.pane && held.room == caller.room));
-            if let Some(alias) = alias.as_deref() {
-                reservations.push(HandleReservation {
-                    room: caller.room.clone(),
-                    pane: caller.pane.clone(),
-                    handle: alias.to_string(),
-                    at: OffsetDateTime::now_utc(),
-                });
-            }
-        }
+        self.reserve_identity_alias(caller, alias.as_deref(), OffsetDateTime::now_utc())
+            .await;
         self.publish_change();
         let mut updated = caller.clone();
         updated.alias = alias;
         updated.roles = roles;
         Ok(updated)
+    }
+
+    async fn reserve_identity_alias(
+        &self,
+        participant: &Participant,
+        alias: Option<&str>,
+        at: OffsetDateTime,
+    ) {
+        let mut reservations = self.reservations.write().await;
+        reservations
+            .retain(|held| !(held.pane == participant.pane && held.room == participant.room));
+        if let Some(alias) = alias {
+            reservations.push(HandleReservation {
+                room: participant.room.clone(),
+                pane: participant.pane.clone(),
+                handle: alias.to_string(),
+                at,
+            });
+        }
     }
 
     pub async fn create(
@@ -3147,6 +3322,87 @@ fn mint_from_family(base: &str, taken: &[String]) -> Option<String> {
             .all(|held| !held.eq_ignore_ascii_case(&candidate))
             .then_some(candidate)
     })
+}
+
+fn apply_identity(participant: &mut Participant, identity: &CollaborationIdentity) {
+    participant.alias.clone_from(&identity.alias);
+    participant.roles.clone_from(&identity.roles);
+}
+
+fn stale_pane_identity(
+    identity: &CollaborationIdentity,
+    participant: &Participant,
+    live_sessions: &[String],
+) -> bool {
+    identity.pane == participant.pane
+        && identity.socket == participant.socket
+        && identity.agent_session_id != participant.agent_session_id
+        && !live_sessions.contains(&identity.agent_session_id)
+}
+
+fn participant_alias_in_use(
+    alias: &str,
+    participant: &Participant,
+    participants: &[Participant],
+) -> bool {
+    participants.iter().any(|other| {
+        other.room == participant.room
+            && other.pane != participant.pane
+            && other
+                .alias
+                .as_deref()
+                .is_some_and(|held| held.eq_ignore_ascii_case(alias))
+    })
+}
+
+fn identity_alias_in_use(
+    identities: &[CollaborationIdentity],
+    caller: &Participant,
+    live_participants: &[Participant],
+    alias: &str,
+) -> bool {
+    identities.iter().any(|identity| {
+        identity.room == caller.room
+            && identity
+                .alias
+                .as_deref()
+                .is_some_and(|held| held.eq_ignore_ascii_case(alias))
+            && !identity.matches(caller)
+            && live_participants
+                .iter()
+                .any(|participant| identity.matches(participant))
+    })
+}
+
+fn default_agent_handle(kind: AgentKind) -> &'static str {
+    match kind {
+        AgentKind::ClaudeCode => "claude",
+        AgentKind::Opencode => "opencode",
+        AgentKind::Codex => "codex",
+        AgentKind::GeminiCli => "gemini",
+        AgentKind::Antigravity => "agy",
+        AgentKind::Task => "task",
+        AgentKind::Unknown => "agent",
+    }
+}
+
+fn generic_window_alias(alias: &str) -> bool {
+    matches!(
+        alias,
+        "zsh"
+            | "bash"
+            | "sh"
+            | "fish"
+            | "docker"
+            | "claude"
+            | "codex"
+            | "node"
+            | "python"
+            | "python3"
+            | "ssh"
+            | "tmux"
+            | "opencode"
+    )
 }
 
 /// A room with this many agents of one runtime is not a room; this bounds the
@@ -5413,12 +5669,12 @@ mod tests {
 
         let mut replacement = vec![participant("%2", "replacement-session")];
         mailbox.enrich_participants(&mut replacement).await;
-        assert!(replacement[0].alias.is_none());
-        assert!(replacement[0].roles.is_empty());
+        assert_eq!(replacement[0].alias.as_deref(), Some("reviewer"));
+        assert_eq!(replacement[0].roles, vec!["review", "rust"]);
     }
 
     #[tokio::test]
-    async fn identity_survives_reload_without_following_pane_reuse() {
+    async fn identity_does_not_follow_pane_reuse_while_old_session_is_live() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("collaboration.json");
         let options = CollaborationOptions {
@@ -5443,6 +5699,157 @@ mod tests {
         assert_eq!(participants[0].alias.as_deref(), Some("builder"));
         assert_eq!(participants[0].roles, vec!["implementation"]);
         assert!(participants[1].alias.is_none());
+    }
+
+    #[tokio::test]
+    async fn pane_identity_migrates_to_new_session_and_survives_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("collaboration.json");
+        let options = CollaborationOptions {
+            path: Some(path),
+            ..CollaborationOptions::default()
+        };
+        let original = participant("%4", "original-session");
+        let mailbox = CollaborationStore::load(options.clone()).await.unwrap();
+        mailbox
+            .set_identity(
+                &original,
+                std::slice::from_ref(&original),
+                Some("builder".into()),
+                vec!["implementation".into()],
+            )
+            .await
+            .unwrap();
+
+        let mut replacement = vec![participant("%4", "replacement-session")];
+        mailbox.enrich_participants(&mut replacement).await;
+        assert_eq!(replacement[0].alias.as_deref(), Some("builder"));
+        assert_eq!(replacement[0].roles, vec!["implementation"]);
+        let identities = mailbox.identities.read().await;
+        assert_eq!(identities.len(), 1);
+        assert_eq!(identities[0].agent_session_id, "replacement-session");
+        drop(identities);
+
+        let reloaded = CollaborationStore::load(options).await.unwrap();
+        let mut replacement = vec![participant("%4", "replacement-session")];
+        reloaded.enrich_participants(&mut replacement).await;
+        assert_eq!(replacement[0].alias.as_deref(), Some("builder"));
+        assert_eq!(replacement[0].roles, vec!["implementation"]);
+    }
+
+    #[tokio::test]
+    async fn pane_identity_does_not_migrate_when_old_session_is_live() {
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let original = participant("%4", "original-session");
+        mailbox
+            .set_identity(
+                &original,
+                std::slice::from_ref(&original),
+                Some("builder".into()),
+                vec!["implementation".into()],
+            )
+            .await
+            .unwrap();
+        let mut participants = vec![original, participant("%4", "replacement-session")];
+        mailbox.enrich_participants(&mut participants).await;
+        assert_eq!(participants[0].alias.as_deref(), Some("builder"));
+        assert!(participants[1].alias.is_none());
+    }
+
+    #[tokio::test]
+    async fn pane_identity_migration_skips_alias_answered_by_another_pane() {
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let original = participant("%4", "original-session");
+        mailbox
+            .set_identity(
+                &original,
+                std::slice::from_ref(&original),
+                Some("builder".into()),
+                vec!["implementation".into()],
+            )
+            .await
+            .unwrap();
+        let occupied = Participant {
+            alias: Some("BUILDER".into()),
+            ..participant("%5", "occupied-session")
+        };
+        let mut participants = vec![participant("%4", "replacement-session"), occupied];
+        mailbox.enrich_participants(&mut participants).await;
+        assert!(participants[0].alias.is_none());
+        assert!(participants[0].roles.is_empty());
+    }
+
+    #[tokio::test]
+    async fn singleton_window_name_becomes_persisted_alias() {
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let mut participants = vec![Participant {
+            window_name: Some("Tessa".into()),
+            ..participant("%1", "session")
+        }];
+        mailbox.enrich_participants(&mut participants).await;
+        assert_eq!(participants[0].alias.as_deref(), Some("tessa"));
+        let identities = mailbox.identities.read().await;
+        assert_eq!(identities.len(), 1);
+        assert_eq!(identities[0].alias.as_deref(), Some("tessa"));
+    }
+
+    #[tokio::test]
+    async fn shared_window_does_not_get_window_alias() {
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let mut participants = vec![
+            Participant {
+                window_name: Some("tessa".into()),
+                ..participant("%1", "one")
+            },
+            Participant {
+                window_name: Some("tessa".into()),
+                ..participant("%2", "two")
+            },
+        ];
+        mailbox.enrich_participants(&mut participants).await;
+        assert!(participants
+            .iter()
+            .all(|participant| participant.alias.is_none()));
+        assert!(mailbox.identities.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn generic_window_names_do_not_get_window_aliases() {
+        for name in ["zsh", "docker"] {
+            let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+            let mut participants = vec![Participant {
+                window_name: Some(name.into()),
+                ..participant("%1", "session")
+            }];
+            mailbox.enrich_participants(&mut participants).await;
+            assert!(participants[0].alias.is_none(), "window name {name}");
+            assert!(mailbox.identities.read().await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn pane_option_alias_prevents_window_auto_alias() {
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let panes = vec![managed_pane("%1", "implementer", "launcher")];
+        let store = crate::Store::shared();
+        store
+            .apply(&crate::event::AgentEvent::Started {
+                id: crate::event::AgentId {
+                    kind: AgentKind::Codex,
+                    session_id: "session".into(),
+                    surface: None,
+                    pane: Some("%1".into()),
+                    tmux_socket: Some("default".into()),
+                    cwd: Some("/repo".into()),
+                },
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+        let mut participants = participants_from(&store.snapshot().await, &panes);
+        participants[0].window_name = Some("tessa".into());
+        mailbox.enrich_participants(&mut participants).await;
+        assert_eq!(participants[0].alias.as_deref(), Some("launcher"));
+        assert!(mailbox.identities.read().await.is_empty());
     }
 
     #[tokio::test]
