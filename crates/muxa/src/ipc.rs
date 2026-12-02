@@ -557,6 +557,11 @@ enum RequestBody {
     /// actual requests still goes through the normal participant/operator
     /// authorization paths.
     CollaborationSubscribe,
+    /// Long-lived Claude Code channel stream for the agent at `origin`: the
+    /// daemon pushes wake texts down it instead of typing into the pane.
+    CollaborationChannel {
+        origin: CollaborationOrigin,
+    },
     CollaborationList {
         origin: CollaborationOrigin,
         #[serde(default)]
@@ -722,6 +727,7 @@ const CAPABILITIES: &[&str] = &[
     "collaboration_lifecycle",
     "collaboration_wait",
     "collaboration_subscribe",
+    "collaboration_channel_v1",
     "collaboration_identity",
     "collaboration_provenance",
     "collaboration_scope",
@@ -2182,6 +2188,41 @@ async fn stream_revision_updates(
                     return Ok(());
                 }
                 let frame = serde_json::json!({ "revision": *changes.borrow_and_update() });
+                let bytes = encode_line(&frame, protocol)?;
+                if writer.write_all(&bytes).await.is_err()
+                    || writer.flush().await.is_err()
+                {
+                    return Ok(());
+                }
+            }
+            _ = keepalive.tick() => {
+                if writer.write_all(b"\n").await.is_err()
+                    || writer.flush().await.is_err()
+                {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+/// Write each channel text as `{"channel_text": …}` until the client goes
+/// away. Keepalive newlines detect a dead client between deliveries.
+async fn stream_channel_texts(
+    mut writer: tokio::net::unix::OwnedWriteHalf,
+    mut texts: tokio::sync::mpsc::UnboundedReceiver<String>,
+    protocol: u32,
+) -> Result<(), RuntimeError> {
+    let mut keepalive = tokio::time::interval(STREAM_KEEPALIVE_INTERVAL);
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    keepalive.tick().await;
+    loop {
+        tokio::select! {
+            text = texts.recv() => {
+                let Some(text) = text else {
+                    return Ok(());
+                };
+                let frame = serde_json::json!({ "channel_text": text });
                 let bytes = encode_line(&frame, protocol)?;
                 if writer.write_all(&bytes).await.is_err()
                     || writer.flush().await.is_err()
@@ -3829,6 +3870,20 @@ async fn handle(
                     );
                     return stream_revision_updates(writer, changes, stream_proto).await;
                 }
+                RequestBody::CollaborationChannel { origin } => {
+                    kind = "collaboration_channel";
+                    let stream_proto = negotiated.unwrap_or(PROTOCOL_VERSION);
+                    let ack_bytes = encode_line(&Response::ok(), stream_proto)?;
+                    if !write_line_or_closed(&mut writer, &ack_bytes).await? {
+                        return Ok(());
+                    }
+                    let (id, texts) = collaboration.register_channel(origin);
+                    tracing::debug!(channel_id = id, kind, "collaboration channel subscriber registered");
+                    let result = stream_channel_texts(writer, texts, stream_proto).await;
+                    collaboration.unregister_channel(id);
+                    tracing::debug!(channel_id = id, "collaboration channel subscriber closed");
+                    return result;
+                }
                 RequestBody::CollaborationList {
                     origin,
                     mailbox,
@@ -4579,6 +4634,38 @@ impl FleetUpdateStream {
     }
 }
 
+/// Client end of a `collaboration_channel` stream.
+pub struct CollaborationChannelStream {
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    line: String,
+}
+
+impl CollaborationChannelStream {
+    /// Next text to push into the session; `None` when the daemon closed.
+    pub async fn recv(&mut self) -> Result<Option<String>, RuntimeError> {
+        loop {
+            self.line.clear();
+            let n = read_limited_line(&mut self.reader, &mut self.line).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            let trimmed = self.line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let frame: serde_json::Value = serde_json::from_str(trimmed)?;
+            return frame["channel_text"]
+                .as_str()
+                .map(|text| Some(text.to_string()))
+                .ok_or_else(|| {
+                    RuntimeError::Json(serde::de::Error::custom(
+                        "collaboration channel frame is missing channel_text",
+                    ))
+                });
+        }
+    }
+}
+
 impl CollaborationUpdateStream {
     pub async fn recv(&mut self) -> Result<Option<u64>, RuntimeError> {
         loop {
@@ -4741,6 +4828,50 @@ impl Client {
     ) -> Result<CollaborationUpdateStream, RuntimeError> {
         self.revision_subscribe_inner("collaboration_subscribe")
             .await
+    }
+
+    /// Open the Claude Code channel stream for the agent at `origin`.
+    pub async fn collaboration_channel(
+        &self,
+        origin: &CollaborationOrigin,
+    ) -> Result<CollaborationChannelStream, RuntimeError> {
+        tokio::time::timeout(CLIENT_CALL_TIMEOUT, async {
+            let stream = UnixStream::connect(&self.socket_path)
+                .await
+                .map_err(|error| match error.kind() {
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound => {
+                        RuntimeError::NotConnected(self.socket_path.clone())
+                    }
+                    _ => RuntimeError::Io(error),
+                })?;
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            self.send_hello(&mut reader, &mut writer).await?;
+            let mut request = serde_json::to_vec(&serde_json::json!({
+                "protocol": PROTOCOL_VERSION,
+                "kind": "collaboration_channel",
+                "origin": origin,
+            }))?;
+            request.push(b'\n');
+            writer.write_all(&request).await?;
+            writer.flush().await?;
+            let mut ack = String::new();
+            read_limited_line(&mut reader, &mut ack).await?;
+            let ack: serde_json::Value = serde_json::from_str(ack.trim())?;
+            if !ack["ok"].as_bool().unwrap_or(false) {
+                return Err(RuntimeError::Json(serde::de::Error::custom(format!(
+                    "collaboration_channel rejected: {}",
+                    ack["error"].as_str().unwrap_or("(no error message)")
+                ))));
+            }
+            drop(writer);
+            Ok(CollaborationChannelStream {
+                reader,
+                line: String::new(),
+            })
+        })
+        .await
+        .map_err(|_| RuntimeError::Timeout(CLIENT_CALL_TIMEOUT))?
     }
 
     pub async fn ask_subscribe(&self) -> Result<CollaborationUpdateStream, RuntimeError> {

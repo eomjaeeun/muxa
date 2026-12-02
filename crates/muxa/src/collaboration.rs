@@ -1503,9 +1503,118 @@ pub struct CollaborationStore {
     /// latest revision and wakes every subscriber, avoiding both lost
     /// notifications and broadcast-lag recovery machinery.
     changes: watch::Sender<u64>,
+    /// Live Claude Code channel subscribers (`muxa mcp` processes whose
+    /// Claude was launched with the muxa channel enabled). In memory only:
+    /// a subscriber lives exactly as long as its daemon connection.
+    channels: std::sync::Mutex<Vec<ChannelSubscriber>>,
+    next_channel_id: AtomicU64,
+}
+
+/// One `muxa mcp` connection that can push text into its Claude session
+/// through a Claude Code channel instead of the pane's input box.
+#[derive(Debug)]
+struct ChannelSubscriber {
+    id: u64,
+    origin: CollaborationOrigin,
+    sender: tokio::sync::mpsc::UnboundedSender<String>,
+    /// Set when a channel delivery did not start a turn: the session most
+    /// likely dropped it (launched without the channel flag), so typed
+    /// delivery is used for the rest of this connection's life.
+    unusable: bool,
+}
+
+/// Whether `participant` is the agent `origin` names: same pane, and when the
+/// origin carries a socket, the same multiplexer endpoint.
+pub fn origin_matches_participant(origin: &CollaborationOrigin, participant: &Participant) -> bool {
+    participant.pane == origin.pane
+        && origin.socket.as_deref().is_none_or(|socket| {
+            participant.socket.as_deref().is_some_and(|candidate| {
+                crate::backend::pane_endpoints_match(Some(&origin.pane), candidate, socket)
+            })
+        })
 }
 
 impl CollaborationStore {
+    /// Register a channel subscriber for `origin`. Replaces any earlier
+    /// subscriber for the same origin. Returns its id and the receiver that
+    /// yields texts to push into the session.
+    pub fn register_channel(
+        &self,
+        origin: CollaborationOrigin,
+    ) -> (u64, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let id = self.next_channel_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut channels = self.channels.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        channels.retain(|sub| sub.origin.pane != origin.pane || sub.origin.socket != origin.socket);
+        channels.push(ChannelSubscriber {
+            id,
+            origin,
+            sender,
+            unusable: false,
+        });
+        (id, receiver)
+    }
+
+    /// Drop the subscriber `id` (its connection closed).
+    pub fn unregister_channel(&self, id: u64) {
+        self.channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|sub| sub.id != id);
+    }
+
+    /// Whether `participant` has a live channel subscriber that has not been
+    /// marked unusable.
+    pub fn has_usable_channel(&self, participant: &Participant) -> bool {
+        self.channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|sub| {
+                !sub.unusable
+                    && !sub.sender.is_closed()
+                    && origin_matches_participant(&sub.origin, participant)
+            })
+    }
+
+    /// Queue `text` for `participant`'s channel. `true` only when a usable
+    /// live subscriber accepted it.
+    pub fn push_channel(&self, participant: &Participant, text: &str) -> bool {
+        self.channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|sub| {
+                !sub.unusable
+                    && !sub.sender.is_closed()
+                    && origin_matches_participant(&sub.origin, participant)
+            })
+            .is_some_and(|sub| sub.sender.send(text.to_string()).is_ok())
+    }
+
+    /// Stop using channel delivery for `participant` until its MCP reconnects.
+    pub fn mark_channel_unusable(&self, participant: &Participant) {
+        for sub in self
+            .channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter_mut()
+            .filter(|sub| origin_matches_participant(&sub.origin, participant))
+        {
+            sub.unusable = true;
+        }
+    }
+
+    /// `"channel"` when wakes for `participant` go through a usable channel,
+    /// otherwise `"typed"`.
+    pub fn delivery_mode(&self, participant: &Participant) -> &'static str {
+        if self.has_usable_channel(participant) {
+            "channel"
+        } else {
+            "typed"
+        }
+    }
+
     /// The configured reach of collaboration addressing and peer discovery.
     /// Read by the IPC handlers that resolve targets and build room context.
     pub fn scope(&self) -> crate::config::CollaborationScope {
@@ -1525,6 +1634,8 @@ impl CollaborationStore {
             reservations: RwLock::new(Vec::new()),
             transaction_lock: Mutex::new(()),
             changes,
+            channels: std::sync::Mutex::new(Vec::new()),
+            next_channel_id: AtomicU64::new(0),
         })
     }
 
@@ -1590,6 +1701,8 @@ impl CollaborationStore {
             reservations: RwLock::new(Vec::new()),
             transaction_lock: Mutex::new(()),
             changes,
+            channels: std::sync::Mutex::new(Vec::new()),
+            next_channel_id: AtomicU64::new(0),
         });
         if let Some(days) = store.opts.retention_days {
             let seconds = days.saturating_mul(24 * 60 * 60).min(i64::MAX as u64);
@@ -2953,14 +3066,7 @@ pub fn resolve_origin(
     }
     let matches: Vec<_> = participants
         .iter()
-        .filter(|participant| {
-            participant.pane == origin.pane
-                && origin.socket.as_deref().is_none_or(|socket| {
-                    participant.socket.as_deref().is_some_and(|candidate| {
-                        crate::backend::pane_endpoints_match(Some(&origin.pane), candidate, socket)
-                    })
-                })
-        })
+        .filter(|participant| origin_matches_participant(origin, participant))
         .cloned()
         .collect();
     match matches.as_slice() {

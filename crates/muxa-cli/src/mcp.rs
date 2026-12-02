@@ -167,6 +167,24 @@ where
 {
     let mut lines = reader.lines();
     let writer = Arc::new(Mutex::new(writer));
+    // Claude Code channel: only when this session's Claude was launched with
+    // the muxa channel enabled, since a channel notification to a session
+    // without it is silently dropped.
+    let channel_task = if config.collaboration.channel && claude_channel_enabled_in_ancestry() {
+        match current_collaboration_origin() {
+            Ok(origin) => Some(tokio::spawn(run_channel_stream(
+                client.clone(),
+                origin,
+                Arc::clone(&writer),
+            ))),
+            Err(error) => {
+                tracing::debug!(%error, "mcp: channel enabled but this pane is unknown");
+                None
+            }
+        }
+    } else {
+        None
+    };
     // In-flight dispatch tasks, tracked so we can drain them when stdin
     // closes rather than dropping a response mid-flight.
     let mut tasks: JoinSet<()> = JoinSet::new();
@@ -205,7 +223,121 @@ where
 
     // stdin closed: let any in-flight dispatches finish writing before exit.
     while tasks.join_next().await.is_some() {}
+    if let Some(task) = channel_task {
+        task.abort();
+    }
     Ok(())
+}
+
+/// The `notifications/claude/channel` line Claude Code turns into a
+/// `<channel source="muxa">` turn.
+fn channel_notification(text: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/claude/channel",
+        "params": { "content": text },
+    })
+}
+
+/// Hold the daemon's channel stream open for `origin` and forward each text
+/// as a channel notification. Reconnects after a daemon restart; ends when
+/// stdout is gone.
+async fn run_channel_stream<W>(client: Client, origin: CollaborationOrigin, writer: Arc<Mutex<W>>)
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    loop {
+        match client.collaboration_channel(&origin).await {
+            Ok(mut stream) => loop {
+                match stream.recv().await {
+                    Ok(Some(text)) => {
+                        if write_response(&writer, &channel_notification(&text))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        tracing::debug!(%error, "mcp: channel stream failed");
+                        break;
+                    }
+                }
+            },
+            Err(error) => tracing::debug!(%error, "mcp: channel stream unavailable"),
+        }
+        tokio::time::sleep(CHANNEL_RECONNECT_DELAY).await;
+    }
+}
+
+const CHANNEL_RECONNECT_DELAY: Duration = Duration::from_secs(2);
+/// How many parent processes to inspect for the Claude launch flags.
+const CHANNEL_ANCESTRY_HOPS: usize = 8;
+
+/// Whether an ancestor of this process (the Claude Code that spawned this MCP
+/// server) was launched with the muxa channel enabled.
+fn claude_channel_enabled_in_ancestry() -> bool {
+    let mut pid = std::os::unix::process::parent_id();
+    for _ in 0..CHANNEL_ANCESTRY_HOPS {
+        if pid <= 1 {
+            return false;
+        }
+        if let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+            let argv: Vec<String> = raw
+                .split(|byte| *byte == 0)
+                .filter(|arg| !arg.is_empty())
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .collect();
+            if argv_enables_muxa_channel(&argv) {
+                return true;
+            }
+        }
+        match std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| parent_pid_from_stat(&stat))
+        {
+            Some(parent) => pid = parent,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// The parent pid field of a `/proc/<pid>/stat` line. The command name is
+/// parenthesised and may contain spaces, so parse after the last `)`.
+fn parent_pid_from_stat(stat: &str) -> Option<u32> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Whether `argv` carries `--channels` or `--dangerously-load-development-channels`
+/// naming the muxa server (`server:muxa`, or bare `muxa`).
+fn argv_enables_muxa_channel(argv: &[String]) -> bool {
+    const FLAGS: [&str; 2] = ["--channels", "--dangerously-load-development-channels"];
+    let names_muxa = |value: &str| {
+        value
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .any(|entry| entry == "server:muxa" || entry == "muxa")
+    };
+    let mut iter = argv.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if let Some((flag, value)) = arg.split_once('=') {
+            if FLAGS.contains(&flag) && names_muxa(value) {
+                return true;
+            }
+            continue;
+        }
+        if FLAGS.contains(&arg.as_str()) {
+            // Variadic: every following non-flag argument is a value.
+            while let Some(value) = iter.next_if(|next| !next.starts_with('-')) {
+                if names_muxa(value) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Write one response object followed by a newline, holding the shared
@@ -339,7 +471,10 @@ fn initialize_result(config: &muxa::config::Config) -> Value {
     }
     json!({
         "protocolVersion": MCP_PROTOCOL_VERSION,
-        "capabilities": { "tools": {} },
+        "capabilities": {
+            "tools": {},
+            "experimental": { "claude/channel": {} },
+        },
         "serverInfo": {
             "name": "muxa",
             "version": env!("CARGO_PKG_VERSION"),
@@ -3664,6 +3799,7 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "muxa");
         assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
         assert!(init["result"]["capabilities"]["tools"].is_object());
+        assert!(init["result"]["capabilities"]["experimental"]["claude/channel"].is_object());
         let instructions = init["result"]["instructions"].as_str().unwrap();
         assert!(instructions.len() < 2_048, "instructions: {instructions}");
         assert!(instructions.contains("muxa_manage_tmux"));
@@ -4718,6 +4854,51 @@ mod tests {
 
     /// A raw line that isn't JSON at all yields a `-32700` parse error with a
     /// null id, and never crashes the server loop.
+    #[test]
+    fn channel_flag_detection_accepts_only_the_muxa_server() {
+        let argv = |args: &[&str]| args.iter().map(|a| (*a).to_string()).collect::<Vec<_>>();
+        assert!(argv_enables_muxa_channel(&argv(&[
+            "claude",
+            "--dangerously-load-development-channels",
+            "server:muxa",
+        ])));
+        assert!(argv_enables_muxa_channel(&argv(&[
+            "claude",
+            "--channels",
+            "plugin:x@y",
+            "server:muxa",
+            "--model",
+            "opus",
+        ])));
+        assert!(argv_enables_muxa_channel(&argv(&["claude", "--channels=server:other,server:muxa"])));
+        assert!(!argv_enables_muxa_channel(&argv(&[
+            "claude",
+            "--dangerously-load-development-channels",
+            "server:chtest",
+        ])));
+        assert!(!argv_enables_muxa_channel(&argv(&["claude", "server:muxa"])));
+        assert!(!argv_enables_muxa_channel(&argv(&[
+            "claude",
+            "--channels",
+            "--model",
+            "server:muxa",
+        ])));
+    }
+
+    #[test]
+    fn parent_pid_is_read_past_a_command_name_with_spaces() {
+        assert_eq!(parent_pid_from_stat("123 (a b) c) S 77 1 1 0"), Some(77));
+        assert_eq!(parent_pid_from_stat("garbage"), None);
+    }
+
+    #[test]
+    fn channel_notification_has_the_claude_channel_shape() {
+        let note = channel_notification("[muxa:r1] hello");
+        assert_eq!(note["method"], "notifications/claude/channel");
+        assert_eq!(note["params"]["content"], "[muxa:r1] hello");
+        assert!(note.get("id").is_none());
+    }
+
     #[tokio::test]
     async fn serve_reports_parse_error_for_garbage_line() {
         let client = Client::new(std::path::PathBuf::from("/nonexistent/muxa.sock"));

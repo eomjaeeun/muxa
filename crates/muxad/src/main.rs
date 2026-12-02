@@ -58,6 +58,8 @@ const SHUTDOWN_TASK_TIMEOUT_SECONDS: u64 = 2;
 /// driven by mailbox revisions and agent transitions; this only reconciles a
 /// rare dropped/closed transition or state restored during startup.
 const COLLABORATION_WAKE_RECONCILE_SECONDS: u64 = 30;
+/// How often tracked channel pushes are checked for a started turn.
+const COLLABORATION_CHANNEL_SETTLE_SECONDS: u64 = 5;
 /// Carries the daemon image identity across an in-place re-exec.
 const RESTART_GENERATION_ENV: &str = "MUXA_RESTART_GENERATION";
 /// Safety-net rescan for the automation engine. Arming is normally driven by
@@ -1506,16 +1508,23 @@ fn spawn_collaboration_waker_task(
     let mut mailbox_changes = collaboration.subscribe();
     let mut agent_transitions = store.subscribe();
     let wake_payload = cfg.collaboration.wake_payload;
+    let mut channel = ChannelDelivery::from_config(cfg);
     Some(tokio::spawn(async move {
         let mut wake_inflight = HashSet::new();
-        wake_idle_collaboration_peers_with_inflight(
+        wake_idle_collaboration_peers_with_channel(
             &collaboration,
             &store,
             &backends,
             wake_payload,
             &mut wake_inflight,
+            &mut channel,
         )
         .await;
+        let mut channel_settle = tokio::time::interval(std::time::Duration::from_secs(
+            COLLABORATION_CHANNEL_SETTLE_SECONDS,
+        ));
+        channel_settle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        channel_settle.tick().await;
         let mut reconcile = tokio::time::interval(std::time::Duration::from_secs(
             COLLABORATION_WAKE_RECONCILE_SECONDS,
         ));
@@ -1559,15 +1568,22 @@ fn spawn_collaboration_waker_task(
                     wake_inflight.clear();
                     true
                 },
+                _ = channel_settle.tick(), if !channel.pending.is_empty() => {
+                    settle_channel_deliveries(&collaboration, &store, &backends, &mut channel)
+                        .await;
+                    false
+                }
                 _ = shutdown_rx.recv() => break,
             };
             if should_scan {
-                wake_idle_collaboration_peers_with_inflight(
+                settle_channel_deliveries(&collaboration, &store, &backends, &mut channel).await;
+                wake_idle_collaboration_peers_with_channel(
                     &collaboration,
                     &store,
                     &backends,
                     wake_payload,
                     &mut wake_inflight,
+                    &mut channel,
                 )
                 .await;
             }
@@ -1609,12 +1625,138 @@ async fn wake_idle_collaboration_peers_with_full_payload(
     .await;
 }
 
+#[cfg(test)]
 async fn wake_idle_collaboration_peers_with_inflight(
     collaboration: &CollaborationStore,
     store: &muxa::SharedStore,
     backends: &[muxa::SharedBackend],
     wake_payload: CollaborationWakePayload,
     wake_inflight: &mut HashSet<(String, Option<String>, String)>,
+) {
+    wake_idle_collaboration_peers_with_channel(
+        collaboration,
+        store,
+        backends,
+        wake_payload,
+        wake_inflight,
+        &mut ChannelDelivery::disabled(),
+    )
+    .await;
+}
+
+/// Claude Code channel delivery state for the collaboration waker.
+///
+/// A channel push is only "sent"; whether the session actually picked it up
+/// is learned from the recipient's next prompt. Every push is remembered in
+/// `pending` until that proof arrives or `grace` runs out, in which case the
+/// channel is declared unusable for that recipient and the same text is
+/// typed into the pane once.
+struct ChannelDelivery {
+    enabled: bool,
+    grace: std::time::Duration,
+    pending: Vec<PendingChannelDelivery>,
+}
+
+struct PendingChannelDelivery {
+    recipient: muxa::collaboration::Participant,
+    text: String,
+    sent_at: time::OffsetDateTime,
+}
+
+impl ChannelDelivery {
+    #[cfg(test)]
+    fn disabled() -> Self {
+        Self {
+            enabled: false,
+            grace: std::time::Duration::from_secs(20),
+            pending: Vec::new(),
+        }
+    }
+
+    fn from_config(cfg: &Config) -> Self {
+        Self {
+            enabled: cfg.collaboration.channel,
+            grace: std::time::Duration::from_secs(cfg.collaboration.channel_start_grace_secs),
+            pending: Vec::new(),
+        }
+    }
+
+    /// Push `text` through `recipient`'s channel. `true` when a usable live
+    /// subscriber took it; the push is then tracked until proven.
+    fn try_push(
+        &mut self,
+        collaboration: &CollaborationStore,
+        recipient: &muxa::collaboration::Participant,
+        text: &str,
+    ) -> bool {
+        if !self.enabled || !collaboration.push_channel(recipient, text) {
+            return false;
+        }
+        tracing::debug!(pane = recipient.pane, "collaboration wake delivered through channel");
+        self.pending.push(PendingChannelDelivery {
+            recipient: recipient.clone(),
+            text: text.to_string(),
+            sent_at: time::OffsetDateTime::now_utc(),
+        });
+        true
+    }
+}
+
+/// Settle tracked channel pushes: a recipient that left Idle or recorded a
+/// prompt after the push took it; one still untouched after the grace period
+/// never saw it, so its channel is marked unusable and the text is typed.
+async fn settle_channel_deliveries(
+    collaboration: &CollaborationStore,
+    store: &muxa::SharedStore,
+    backends: &[muxa::SharedBackend],
+    channel: &mut ChannelDelivery,
+) {
+    if channel.pending.is_empty() {
+        return;
+    }
+    let agents = store.snapshot().await;
+    let now = time::OffsetDateTime::now_utc();
+    let grace = time::Duration::try_from(channel.grace).unwrap_or(time::Duration::seconds(20));
+    let mut fallbacks = Vec::new();
+    channel.pending.retain(|pending| {
+        let Some(agent) = agents.iter().find(|agent| {
+            agent.pane.as_deref() == Some(pending.recipient.pane.as_str())
+                && agent.session_id == pending.recipient.agent_session_id
+        }) else {
+            // The recipient is gone; nothing left to prove or retype.
+            return false;
+        };
+        let started = agent.state != muxa::AgentState::Idle
+            || agent
+                .last_prompt_at
+                .is_some_and(|prompt_at| prompt_at >= pending.sent_at);
+        if started {
+            return false;
+        }
+        if now - pending.sent_at < grace {
+            return true;
+        }
+        fallbacks.push((pending.recipient.clone(), pending.text.clone()));
+        false
+    });
+    for (recipient, text) in fallbacks {
+        tracing::warn!(
+            pane = recipient.pane,
+            "channel delivery started no turn; marking channel unusable and typing instead",
+        );
+        collaboration.mark_channel_unusable(&recipient);
+        let (sent, submitted) = send_collaboration_wake(&recipient, &text, backends).await;
+        tracing::debug!(pane = recipient.pane, sent, submitted, "typed channel fallback");
+    }
+}
+
+async fn wake_idle_collaboration_peers_with_channel(
+    collaboration: &CollaborationStore,
+    store: &muxa::SharedStore,
+    backends: &[muxa::SharedBackend],
+    wake_payload: CollaborationWakePayload,
+    wake_inflight: &mut HashSet<(String, Option<String>, String)>,
+    channel: &mut ChannelDelivery,
 ) {
     let requests = collaboration.pending_unnotified().await;
     let replies = collaboration.pending_reply_unnotified().await;
@@ -1647,8 +1789,14 @@ async fn wake_idle_collaboration_peers_with_inflight(
         }
         let direct_wake = collaboration_wake_includes_body(wake_payload, &request);
         if direct_wake && direct_wake_body_is_terminal_safe(&request.body) {
-            if deliver_full_collaboration_request(collaboration, recipient, &request, backends)
-                .await
+            if deliver_full_collaboration_request(
+                collaboration,
+                recipient,
+                &request,
+                backends,
+                channel,
+            )
+            .await
             {
                 wake_inflight.insert(wake_key);
             }
@@ -1666,7 +1814,11 @@ async fn wake_idle_collaboration_peers_with_inflight(
             request.kind,
             collaboration_request_source(&request),
         );
-        let (sent, submitted) = send_collaboration_wake(recipient, &prompt, backends).await;
+        let (sent, submitted) = if channel.try_push(collaboration, recipient, &prompt) {
+            (true, true)
+        } else {
+            send_collaboration_wake(recipient, &prompt, backends).await
+        };
         if submitted {
             wake_inflight.insert(wake_key);
         }
@@ -1687,6 +1839,7 @@ async fn wake_idle_collaboration_peers_with_inflight(
         collaboration,
         &participants,
         backends,
+        channel,
         replies,
         wake_inflight,
     )
@@ -1699,6 +1852,7 @@ async fn wake_senders_of_ready_replies(
     collaboration: &CollaborationStore,
     participants: &[muxa::collaboration::Participant],
     backends: &[muxa::SharedBackend],
+    channel: &mut ChannelDelivery,
     replies: Vec<CollaborationRequest>,
     wake_inflight: &mut HashSet<(String, Option<String>, String)>,
 ) {
@@ -1717,7 +1871,11 @@ async fn wake_senders_of_ready_replies(
             request.to.label(),
             request.id,
         );
-        let (sent, submitted) = send_collaboration_wake(sender, &prompt, backends).await;
+        let (sent, submitted) = if channel.try_push(collaboration, sender, &prompt) {
+            (true, true)
+        } else {
+            send_collaboration_wake(sender, &prompt, backends).await
+        };
         if submitted {
             wake_inflight.insert(wake_key);
         }
@@ -1744,6 +1902,7 @@ async fn deliver_full_collaboration_request(
     recipient: &muxa::collaboration::Participant,
     pending: &CollaborationRequest,
     backends: &[muxa::SharedBackend],
+    channel: &mut ChannelDelivery,
 ) -> bool {
     let (request, newly_prepared) = if pending.status == muxa::collaboration::RequestStatus::Queued
     {
@@ -1773,6 +1932,19 @@ async fn deliver_full_collaboration_request(
             } else {
                 interrupted_collaboration_request_prompt(&request)
             };
+            if channel.try_push(collaboration, recipient, &prompt) {
+                // One channel message is the whole delivery: there is no
+                // input box to submit, so both phases complete together.
+                if let Err(error) = collaboration.mark_wake_prompt_written(&request.id).await {
+                    tracing::warn!(
+                        request_id = request.id,
+                        %error,
+                        "failed to persist direct wake prompt phase",
+                    );
+                }
+                mark_collaboration_request_notified(collaboration, &request.id).await;
+                return true;
+            }
             if !send_collaboration_text(recipient, &prompt, backends).await {
                 return false;
             }
@@ -3582,6 +3754,220 @@ mod tests {
             .unwrap();
         assert_eq!(stored.status, RequestStatus::Queued);
         assert!(stored.notified_at.is_some());
+    }
+
+    async fn channel_test_fixture() -> (
+        muxa::SharedStore,
+        Arc<CollaborationStore>,
+        muxa::collaboration::Participant,
+        CollaborationRequest,
+        Arc<Mutex<Vec<(String, String)>>>,
+        muxa::SharedBackend,
+    ) {
+        let store = muxa::Store::shared();
+        add_agent(&store, "%1", "sender", AgentKind::Codex).await;
+        add_agent(&store, "%2", "recipient", AgentKind::ClaudeCode).await;
+        let panes = vec![collaboration_pane("%1", "0"), collaboration_pane("%2", "1")];
+        let participants = muxa::collaboration::participants_from(&store.snapshot().await, &panes);
+        let find = |pane: &str| {
+            participants
+                .iter()
+                .find(|participant| participant.pane == pane)
+                .unwrap()
+                .clone()
+        };
+        let (sender, recipient) = (find("%1"), find("%2"));
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let request = mailbox
+            .create(
+                sender,
+                recipient.clone(),
+                NewRequest {
+                    kind: RequestKind::Task,
+                    body: "channel body".into(),
+                    expects_reply: true,
+                    work_mode: WorkMode::Execute,
+                    thread_id: None,
+                    parent_request_id: None,
+                    workspace_id: None,
+                    work_id: None,
+                    run_id: None,
+                    paths: Vec::new(),
+                    artifacts: Vec::new(),
+                    links: Vec::new(),
+                    air_artifacts: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let backend: muxa::SharedBackend = Arc::new(CollaborationWakeBackend {
+            panes,
+            sends: sends.clone(),
+        });
+        (store, mailbox, recipient, request, sends, backend)
+    }
+
+    fn enabled_channel(grace_secs: u64) -> ChannelDelivery {
+        ChannelDelivery {
+            enabled: true,
+            grace: std::time::Duration::from_secs(grace_secs),
+            pending: Vec::new(),
+        }
+    }
+
+    fn channel_origin(pane: &str) -> muxa::collaboration::CollaborationOrigin {
+        muxa::collaboration::CollaborationOrigin {
+            pane: pane.into(),
+            socket: None,
+            console: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn full_wake_goes_through_a_live_channel_without_typing() {
+        let (store, mailbox, recipient, request, sends, backend) = channel_test_fixture().await;
+        let (_id, mut texts) = mailbox.register_channel(channel_origin("%2"));
+        let mut channel = enabled_channel(20);
+        let mut inflight = HashSet::new();
+
+        wake_idle_collaboration_peers_with_channel(
+            &mailbox,
+            &store,
+            &[backend],
+            CollaborationWakePayload::Full,
+            &mut inflight,
+            &mut channel,
+        )
+        .await;
+
+        assert!(sends.lock().unwrap().is_empty(), "nothing may be typed");
+        let pushed = texts.try_recv().expect("one channel text");
+        assert!(pushed.contains(&request.id));
+        assert!(pushed.contains("channel body"));
+        assert!(texts.try_recv().is_err(), "exactly one channel text");
+        let stored = mailbox.get_for(&recipient, &request.id).await.unwrap();
+        assert_eq!(stored.status, RequestStatus::Claimed);
+        assert!(stored.notified_at.is_some());
+        assert_eq!(channel.pending.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn wake_without_a_channel_subscriber_is_typed_as_before() {
+        let (store, mailbox, _recipient, _request, sends, backend) = channel_test_fixture().await;
+        let mut channel = enabled_channel(20);
+        let mut inflight = HashSet::new();
+
+        wake_idle_collaboration_peers_with_channel(
+            &mailbox,
+            &store,
+            &[backend],
+            CollaborationWakePayload::Full,
+            &mut inflight,
+            &mut channel,
+        )
+        .await;
+
+        let delivered = sends.lock().unwrap();
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(delivered[1], ("%2".into(), "\r".into()));
+        assert!(channel.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn disabled_channel_config_types_even_with_a_subscriber() {
+        let (store, mailbox, _recipient, _request, sends, backend) = channel_test_fixture().await;
+        let (_id, mut texts) = mailbox.register_channel(channel_origin("%2"));
+        let mut channel = ChannelDelivery::disabled();
+        let mut inflight = HashSet::new();
+
+        wake_idle_collaboration_peers_with_channel(
+            &mailbox,
+            &store,
+            &[backend],
+            CollaborationWakePayload::Full,
+            &mut inflight,
+            &mut channel,
+        )
+        .await;
+
+        assert_eq!(sends.lock().unwrap().len(), 2);
+        assert!(texts.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn channel_push_that_starts_no_turn_is_typed_once_and_channel_retired() {
+        let (store, mailbox, recipient, _request, sends, backend) = channel_test_fixture().await;
+        let (_id, mut texts) = mailbox.register_channel(channel_origin("%2"));
+        let mut channel = enabled_channel(0);
+        let mut inflight = HashSet::new();
+        let backends = [backend];
+
+        wake_idle_collaboration_peers_with_channel(
+            &mailbox,
+            &store,
+            &backends,
+            CollaborationWakePayload::Full,
+            &mut inflight,
+            &mut channel,
+        )
+        .await;
+        let pushed = texts.try_recv().expect("channel text");
+        assert!(sends.lock().unwrap().is_empty());
+
+        settle_channel_deliveries(&mailbox, &store, &backends, &mut channel).await;
+
+        {
+            let delivered = sends.lock().unwrap();
+            assert_eq!(delivered.len(), 2, "typed exactly once");
+            assert_eq!(delivered[0], ("%2".into(), pushed));
+            assert_eq!(delivered[1], ("%2".into(), "\r".into()));
+        }
+        assert!(channel.pending.is_empty());
+        assert!(!mailbox.has_usable_channel(&recipient));
+
+        // A second settle must not type it again.
+        settle_channel_deliveries(&mailbox, &store, &backends, &mut channel).await;
+        assert_eq!(sends.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn channel_push_followed_by_a_prompt_is_settled_without_typing() {
+        let (store, mailbox, recipient, _request, sends, backend) = channel_test_fixture().await;
+        let (_id, _texts) = mailbox.register_channel(channel_origin("%2"));
+        let mut channel = enabled_channel(0);
+        let mut inflight = HashSet::new();
+        let backends = [backend];
+
+        wake_idle_collaboration_peers_with_channel(
+            &mailbox,
+            &store,
+            &backends,
+            CollaborationWakePayload::Full,
+            &mut inflight,
+            &mut channel,
+        )
+        .await;
+        store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: AgentId {
+                    kind: AgentKind::ClaudeCode,
+                    session_id: "recipient".into(),
+                    surface: None,
+                    pane: Some("%2".into()),
+                    tmux_socket: Some("default".into()),
+                    cwd: Some("/repo".into()),
+                },
+                prompt: "<channel source=\"muxa\">…</channel>".into(),
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+
+        settle_channel_deliveries(&mailbox, &store, &backends, &mut channel).await;
+
+        assert!(sends.lock().unwrap().is_empty());
+        assert!(channel.pending.is_empty());
+        assert!(mailbox.has_usable_channel(&recipient));
     }
 
     #[tokio::test]

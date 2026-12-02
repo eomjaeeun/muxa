@@ -763,6 +763,14 @@ pub struct CollaborationConfig {
     /// default, which preserves all history. Pruning is whole-thread only and
     /// never removes pending delivery or unread reply state.
     pub retention_days: Option<u64>,
+    /// Deliver wakes to Claude Code sessions through a Claude Code channel
+    /// (`notifications/claude/channel` from `muxa mcp`) instead of typing into
+    /// the pane, when that session was launched with the muxa channel
+    /// enabled. Sessions without it keep typed delivery.
+    pub channel: bool,
+    /// After a channel delivery, how long to wait for the recipient's turn to
+    /// start before deciding the channel is not working and typing it instead.
+    pub channel_start_grace_secs: u64,
 }
 
 impl Default for CollaborationConfig {
@@ -775,6 +783,8 @@ impl Default for CollaborationConfig {
             scope: CollaborationScope::default(),
             max_message_bytes: default_collaboration_max_message_bytes(),
             retention_days: None,
+            channel: true,
+            channel_start_grace_secs: 20,
         }
     }
 }
