@@ -100,7 +100,7 @@ env_vars = ["RMUX", "RMUX_PANE", "TMUX", "TMUX_PANE", "MUXA_SOCKET"]
 ```
 
 Restart agents that were already running so they reload their MCP server list.
-Once connected, muxa's initialization instructions surface same-window peers
+Once connected, muxa's initialization instructions surface peers in the configured scope
 as reviewers or narrowly scoped delegated subagents. An agent can call
 `muxa_collaboration_guide` to retrieve the contract again.
 
@@ -152,12 +152,12 @@ advisory roles, which override the minted one for routing:
 muxa identity set --alias reviewer --role review --role rust
 muxa identity show
 muxa msg send @reviewer "review the auth change" --kind review
-muxa msg send role:rust "investigate this lifetime error"
+muxa msg send @rust "investigate this lifetime error"
 muxa identity clear
 ```
 
 Aliases are unique among live peers in a room. Roles may be shared, but a
-`role:<name>` target is accepted only when exactly one peer matches; ambiguity
+`role:<name>` is not a supported target; use an alias or pane id instead. Ambiguity
 is refused. Identity never follows a later agent that reuses the pane.
 
 ```bash
@@ -241,7 +241,7 @@ worktrees remain the safest choice for concurrent edits.
 | Tool | Purpose |
 | --- | --- |
 | `muxa_collaboration_guide` | Retrieve reviewer, question, delegated-subagent, and AIR handoff contracts. |
-| `muxa_room_context` | Identify self, list same-window peers, and show unread count. |
+| `muxa_room_context` | Identify self, list peers in scope, and show unread count. |
 | `muxa_call_peer` | Expand a registered skill, select a peer, send a durable request, optionally wait, and explicitly spawn when confirmed. |
 | `muxa_peer_report` | Read the newest completed report from a prior peer request, or retrieve an exact request id. |
 | `muxa_set_identity` | Replace this exact session's room-local alias and roles. |
@@ -264,7 +264,7 @@ from message text.
 
 A Claude or Codex agent connected to `muxa mcp` treats `@peer` and
 `@muxa-peer` as reserved Muxa collaboration expressions. Provider mentions such
-as `@codex`, a unique `@alias`, `role:name`, or a natural “call a colleague”
+as `@codex`, a unique `@alias`, or a natural “call a colleague”
 request for new work map to `muxa_call_peer`. A registered skill can be included
 as `/name`:
 

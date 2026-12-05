@@ -122,7 +122,7 @@ impl Component {
             Component::MuxadLaunchd => "muxad: launchd LaunchAgent (auto-start on login)",
             Component::MuxadShellrc => "muxad: shellrc autostart hook (no service manager)",
             Component::Dashboard => "Web dashboard: generate token + enable",
-            Component::Collaboration => "Collaboration: same-window agent request/reply mailbox",
+            Component::Collaboration => "Collaboration: scoped agent request/reply mailbox",
             Component::AgentInstructions => "Agents: global Muxa collaboration entry points",
             Component::AgentSkills => "Agents: shared collaboration skill with symlinks",
             Component::AgentMcp => "Agents: register Muxa MCP for Codex and Claude Code",

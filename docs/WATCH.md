@@ -2,7 +2,7 @@
 
 `muxa watch` is the main interactive surface. It shows tracked agents and
 plain tmux panes, lets you jump to panes, composes prompts, and exchanges
-durable collaboration requests between agents in the same tmux window.
+durable collaboration requests between agents in the configured scope.
 
 For the workspace-card console that keeps you inside the TUI while sending
 prompts, aborting turns, and inspecting live captures, use

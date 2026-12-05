@@ -174,7 +174,7 @@ AIR 1.0 artifact 참조를 첨부할 수 있고, watch mailbox가 profile별 색
 기존 peer 보고는 durable mailbox 보고 도구로 연결되며 명시적인 PR 참조 없이는
 GitHub PR을 의미하지 않습니다. `@peer`는 같은 window의 정상 agent를 결정적으로
 선택하고, `@claude`, `@codex`,
-`@gemini`, `@alias`, `role:name`으로 대상을 좁힐 수 있습니다. 기본 계약은
+`@gemini`, `@alias`으로 대상을 좁힐 수 있습니다. 기본 계약은
 `REVIEW · READ-ONLY`입니다. 변경 실행은 명시적인 task 승인, 새 agent pane 생성은
 별도 확인이 있어야 합니다. Muxa를 업그레이드하거나 등록된 스킬을 바꾼 뒤에는
 실행 중이던 agent를 재시작해야 MCP process가 새 도구와 템플릿을 읽습니다.

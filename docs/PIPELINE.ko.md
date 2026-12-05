@@ -234,7 +234,7 @@ prompt  = '너는 리뷰를 맡는다. 구현을 비판하되 직접 고치지 �
 
 pipeline의 `prompt`는 모든 agent에게 필요한 context를 한 번만 적는 자리이고,
 각 agent의 `prompt`가 그 뒤에 붙습니다. `role`도 pane에 기록되므로 collaboration
-레이어에서 `role:reviewer`로 지목할 수 있습니다.
+레이어에서 alias 또는 pane id로 지목할 수 있습니다.
 
 `layout`은 모든 pane이 생긴 다음에만 적용됩니다. window를 반복해서 split하면
 그때그때 active pane이 반으로 쪼개지므로, 도중에 세 번 고치는 것보다 끝에 한 번

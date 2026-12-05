@@ -67,7 +67,7 @@ or `codex mcp list` (the `muxa` server should list twenty-five tools). Other MCP
 hosts can run `muxa mcp` as a stdio server command in their config.
 
 At initialization muxa tells the agent both the user's configured launch
-preferences and how to use same-window peers as a reviewer, focused question
+preferences and how to use scoped peers as a reviewer, focused question
 target, or delegated subagent. The agent can call `muxa_guide` to retrieve the
 surface/agent defaults and `muxa_collaboration_guide` to retrieve the peer
 contract again at any time. Configure the former under `[mcp.guide]`; see
@@ -158,11 +158,11 @@ it:
 | `muxa_fleet_wait_reply` | `host`, `pane_key`, `request_id`, `timeout_secs?` | Continue an exact remote durable reply wait, including after the target pane exits. |
 | `muxa_wait_for_change` | `timeout_secs?`, `pane?`, `until?`, `include_capture?` | Wait for any change or a focused settled/idle/blocked/stopped state, optionally returning the screen. |
 | `muxa_collaboration_guide` | — | Show the recommended reviewer, question, delegated-subagent, incoming-work, and AIR handoff contracts. |
-| `muxa_room_context` | — | Identify self, list same-window peers, and report unread request/reply counts. |
+| `muxa_room_context` | — | Identify self, list peers in scope, and report unread request/reply counts. |
 | `muxa_call_peer` | `target?`, `intent?`, `body?`, `skill?`, `context?`, `execute?`, `paths?`, `wait?`, `timeout_secs?`, `spawn_if_missing?`, `spawn_agent?`, `spawn_timeout_secs?`, `air_artifacts?` | Expand a registered skill, select a peer, send a durable request, optionally wait for its reply, and explicitly spawn an agent when no peer exists. |
-| `muxa_peer_report` | `target?`, `request_id?` | Read the newest completed peer report, optionally filtered by provider/pane/alias/role, or retrieve an exact prior request. |
+| `muxa_peer_report` | `target?`, `request_id?` | Read the newest completed peer report, optionally filtered by provider/pane/alias, or retrieve an exact prior request. |
 | `muxa_set_identity` | `alias?`, `roles?` | Replace this exact session's room-local alias and role set; empty input clears it. |
-| `muxa_send_message` | `target`, `body`, `kind?`, `work_mode?`, `paths?`, `air_artifacts?` | Create a durable same-window peer request. |
+| `muxa_send_message` | `target`, `body`, `kind?`, `work_mode?`, `paths?`, `air_artifacts?` | Create a durable peer request in the configured scope. |
 | `muxa_inbox` | — | Claim and read requests addressed to this exact agent session. |
 | `muxa_list_messages` | `mailbox?` | List incoming, sent, or all requests without claiming. |
 | `muxa_reply` | `request_id`, `status`, `body`, `artifacts?`, `air_artifacts?` | Return a structured terminal response. |
@@ -194,8 +194,8 @@ existing report, reply, findings, or conversation map to `muxa_peer_report`
 first. Muxa does not intercept terminal keystrokes. `target="auto"` prefers a
 healthy peer from a
 different provider, then applies stable state/provider/numeric-pane ordering.
-Use a provider, pane id, unique alias, or `role:name` when the recipient
-matters. Ambiguous roles are refused instead of guessed.
+Use a provider, pane id, or unique alias when the recipient matters. Role
+metadata is not a routing selector.
 
 Muxa report language never implies a GitHub PR. The agent must not invoke a
 GitHub PR/review workflow unless the user or grounded conversation context
@@ -357,8 +357,7 @@ Reply wakes remain body-free. Enable the tools with `[collaboration] enabled =
 true`; see `docs/COLLABORATION.ko.md`.
 
 For rooms with several agents, call `muxa_set_identity` once per agent and
-route with `@alias` or `role:<name>`. Aliases must be unique among live peers;
-role routing refuses multiple matches instead of picking one arbitrarily.
+route with `@alias` or a pane id. Aliases must be unique among live peers.
 
 ### Peer reviewer or delegated subagent
 

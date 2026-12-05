@@ -301,7 +301,7 @@ pub struct Participant {
     /// Optional room-local address registered by this exact agent session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
-    /// Advisory capabilities/responsibilities used by `role:<name>` routing.
+    /// Advisory capabilities/responsibilities stored with this identity.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roles: Vec<String>,
     /// This participant is the operator console, not a pane-hosted agent.
@@ -768,12 +768,16 @@ pub enum CollaborationError {
     UnknownOrigin(String),
     #[error("collaboration origin is ambiguous across tmux servers: {0}")]
     AmbiguousOrigin(String),
-    #[error("no peer is available in this tmux window")]
+    #[error("no peer is available")]
     NoPeer,
-    #[error("target {0:?} is ambiguous in this tmux window")]
+    #[error("target {0:?} is ambiguous")]
     AmbiguousTarget(String),
-    #[error("target {0:?} is not a peer in this tmux window")]
+    #[error("target {0:?} is not a peer")]
     UnknownTarget(String),
+    #[error("\"peer\" matches {0} agents; name one with @alias or pane id: {1}")]
+    AmbiguousPeer(usize, String),
+    #[error("role targeting is not supported; to reach the agent named \"{0}\" use @{0}")]
+    RoleTargetUnsupported(String),
     #[error("message is empty")]
     EmptyMessage,
     #[error("message exceeds the configured {0}-byte limit")]
@@ -2961,12 +2965,10 @@ pub fn participants_from(agents: &[Agent], panes: &[PaneInfo]) -> Vec<Participan
             window_name: (!pane.window_name.is_empty()).then(|| pane.window_name.clone()),
             state: agent.state,
             cwd: agent.cwd.clone(),
-            // Seeded from what the launcher stamped on the pane. A pipeline
-            // agent is addressable as `role:reviewer` / `@review` from the
-            // moment its pane exists, without waiting for it to run
-            // `muxa identity set` — which it never does, and could not do
-            // before its first turn anyway. `enrich_participants` replaces
-            // both if the agent registered an identity of its own.
+            // Seeded from what the launcher stamped on the pane. This keeps
+            // pipeline identity metadata available from the moment its pane
+            // exists, without waiting for `muxa identity set`. Enrichment
+            // replaces both if the agent registered an identity of its own.
             alias: pane.agent_alias.clone(),
             roles: pane.agent_role.clone().into_iter().collect(),
             console: false,
@@ -3083,10 +3085,8 @@ pub fn resolve_target(
     scope: crate::config::CollaborationScope,
 ) -> Result<Participant, CollaborationError> {
     // Host scope removes the room restriction for explicitly named targets.
-    // The singular, implicit `peer` shorthand is the exception: it always
-    // means the one other participant in the sender's room. Keep this
-    // explicit-pane path so pane targets retain their established direct
-    // lookup and ambiguity behavior across tmux endpoints.
+    // Keep this explicit-pane path so pane targets retain their established
+    // direct lookup and ambiguity behavior across tmux endpoints.
     if scope == crate::config::CollaborationScope::Host {
         let pane = selector.strip_prefix("pane:").unwrap_or(selector);
         if pane.starts_with('%') {
@@ -3110,15 +3110,27 @@ pub fn resolve_target(
         })
         .collect();
     if selector == "peer" {
-        let room_peers: Vec<_> = participants
-            .iter()
-            .filter(|candidate| !candidate.same_endpoint(sender) && candidate.room == sender.room)
-            .collect();
-        return match room_peers.as_slice() {
+        return match peers.as_slice() {
             [peer] => Ok((*peer).clone()),
             [] => Err(CollaborationError::NoPeer),
-            _ => Err(CollaborationError::AmbiguousTarget(selector.to_string())),
+            peers => {
+                let candidates = peers
+                    .iter()
+                    .map(|peer| {
+                        let name = peer
+                            .alias
+                            .as_deref()
+                            .map_or_else(|| peer.label(), |alias| format!("@{alias}"));
+                        format!("{name} ({})", peer.pane)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(CollaborationError::AmbiguousPeer(peers.len(), candidates))
+            }
         };
+    }
+    if let Some(role) = selector.strip_prefix("role:") {
+        return Err(CollaborationError::RoleTargetUnsupported(role.to_string()));
     }
     if let Some(alias) = selector
         .strip_prefix('@')
@@ -3131,18 +3143,6 @@ pub fn resolve_target(
                     .alias
                     .as_deref()
                     .is_some_and(|value| value.eq_ignore_ascii_case(alias))
-            })
-            .collect();
-        return select_target(matches, selector);
-    }
-    if let Some(role) = selector.strip_prefix("role:") {
-        let matches: Vec<_> = peers
-            .into_iter()
-            .filter(|candidate| {
-                candidate
-                    .roles
-                    .iter()
-                    .any(|value| value.eq_ignore_ascii_case(role))
             })
             .collect();
         return select_target(matches, selector);
@@ -3178,7 +3178,7 @@ fn select_target(
 /// unaided (see [`PENDING_SESSION_PREFIX`]).
 ///
 /// Deliberately narrow. It requires all of:
-/// * an **explicit pane selector** — `peer`, `@alias` and `role:` stay
+/// * an **explicit pane selector** — `peer` and `@alias` stay
 ///   registered-peer concepts, so no automatic routing can land here;
 /// * a pane muxa itself marked as an agent launch (`@muxa_agent_role` /
 ///   `@muxa_agent_alias`) or that discovery already classified as an agent
@@ -3719,11 +3719,8 @@ mod tests {
         }
     }
 
-    /// The bug this closes: `muxa work up` stamps `@muxa_agent_role` on the
-    /// pane, but the room only knew about identities an agent registered for
-    /// itself — which a pipeline agent never does. `role:implementer` matched
-    /// nobody, so the reviewer's handoff was dropped and the pair stalled with
-    /// the work looking finished.
+    /// Pipeline role metadata remains available for identity display, while
+    /// aliases are the supported explicit target for collaboration.
     #[tokio::test]
     async fn pipeline_roles_from_pane_metadata_resolve_a_target() {
         let store = crate::Store::shared();
@@ -3754,12 +3751,7 @@ mod tests {
             .find(|p| p.pane == "%2")
             .expect("reviewer participant");
 
-        for selector in [
-            "role:implementer",
-            "role:IMPLEMENTER",
-            "@impl",
-            "alias:impl",
-        ] {
+        for selector in ["@impl", "alias:impl"] {
             let target = resolve_target(
                 reviewer,
                 selector,
@@ -5119,7 +5111,7 @@ mod tests {
     }
 
     #[test]
-    fn peer_selector_refuses_room_local_ambiguity_in_every_scope() {
+    fn peer_selector_refuses_ambiguity_in_every_scope() {
         let sender = participant("%1", "sender");
         let peers = vec![
             sender.clone(),
@@ -5129,7 +5121,7 @@ mod tests {
         for scope in [CollaborationScope::Window, CollaborationScope::Host] {
             assert!(matches!(
                 resolve_target(&sender, "peer", &peers, scope),
-                Err(CollaborationError::AmbiguousTarget(_))
+                Err(CollaborationError::AmbiguousPeer(_, _))
             ));
         }
         assert_eq!(
@@ -5149,7 +5141,7 @@ mod tests {
         other_room.roles = vec!["review".into()];
         let peers = vec![sender.clone(), other_room];
 
-        for selector in ["%99", "pane:%99", "@reviewer", "role:review"] {
+        for selector in ["%99", "pane:%99", "@reviewer"] {
             assert_eq!(
                 resolve_target(&sender, selector, &peers, CollaborationScope::Host)
                     .unwrap()
@@ -5157,28 +5149,35 @@ mod tests {
                 "%99"
             );
         }
+        assert!(matches!(
+            resolve_target(&sender, "role:review", &peers, CollaborationScope::Host),
+            Err(CollaborationError::RoleTargetUnsupported(role)) if role == "review"
+        ));
     }
 
     #[test]
-    fn host_scope_peer_does_not_resolve_across_rooms() {
+    fn host_scope_peer_resolves_to_the_only_peer_in_another_room() {
         let sender = participant("%1", "s1");
         let other_room = participant_in_window("%99", "s99", "@other");
 
-        assert!(matches!(
+        assert_eq!(
             resolve_target(
                 &sender,
                 "peer",
                 &[sender.clone(), other_room],
                 CollaborationScope::Host,
-            ),
-            Err(CollaborationError::NoPeer)
-        ));
+            )
+            .unwrap()
+            .pane,
+            "%99"
+        );
     }
 
     #[test]
-    fn host_scope_peer_selects_the_only_room_mate_among_host_peers() {
+    fn host_scope_peer_lists_all_candidates_when_ambiguous() {
         let sender = participant("%1", "s1");
-        let room_mate = participant("%2", "s2");
+        let mut room_mate = participant("%2", "s2");
+        room_mate.alias = Some("marie".into());
         let peers = vec![
             sender.clone(),
             room_mate.clone(),
@@ -5187,10 +5186,12 @@ mod tests {
             participant_in_window("%5", "s5", "@other-c"),
         ];
 
-        assert_eq!(
-            resolve_target(&sender, "peer", &peers, CollaborationScope::Host).unwrap(),
-            room_mate
-        );
+        let error = resolve_target(&sender, "peer", &peers, CollaborationScope::Host)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("\"peer\" matches 4 agents"));
+        assert!(error.contains("@marie (%2)"));
+        assert!(error.contains("codex@%3 (%3)"));
     }
 
     #[test]
@@ -5202,9 +5203,13 @@ mod tests {
         other_room.roles = vec!["review".into()];
         let peers = vec![sender.clone(), other_room];
 
-        for selector in ["%99", "pane:%99", "peer", "@reviewer", "role:review"] {
+        for selector in ["%99", "pane:%99", "peer", "@reviewer"] {
             assert!(resolve_target(&sender, selector, &peers, CollaborationScope::Window).is_err());
         }
+        assert!(matches!(
+            resolve_target(&sender, "role:review", &peers, CollaborationScope::Window),
+            Err(CollaborationError::RoleTargetUnsupported(_))
+        ));
     }
 
     #[test]
@@ -5824,25 +5829,14 @@ mod tests {
             .pane,
             "%2"
         );
-        assert_eq!(
+        assert!(matches!(
             resolve_target(
                 enriched_sender,
                 "role:rust",
                 &enriched,
                 CollaborationScope::Window
-            )
-            .unwrap()
-            .pane,
-            "%2"
-        );
-        assert!(matches!(
-            resolve_target(
-                enriched_sender,
-                "role:review",
-                &enriched,
-                CollaborationScope::Window
             ),
-            Err(CollaborationError::AmbiguousTarget(_))
+            Err(CollaborationError::RoleTargetUnsupported(role)) if role == "rust"
         ));
 
         let mut replacement = vec![Participant {

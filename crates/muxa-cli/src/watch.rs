@@ -10988,7 +10988,7 @@ pub(crate) enum Action {
     /// Change the collaboration screen's independent table/sequence axis.
     SetCollabLayout(CollabLayout),
     SetScreen(WatchScreen),
-    /// Resolve the selected row as a same-window collaboration peer and open
+    /// Resolve the selected row as a collaboration peer in the configured scope and open
     /// the durable request composer.
     OpenCollaborationMessage,
     ToggleCollaborationMark,
@@ -12865,7 +12865,7 @@ fn composer_cycle_option(app: &mut App) -> bool {
         }
         CollaborationComposeTarget::Prompt { .. }
         | CollaborationComposeTarget::PromptTopology { .. } => {
-            hint = Some("requests need a same-window peer — keystrokes only here");
+            hint = Some("requests need a peer in the configured scope — keystrokes only here");
             None
         }
     };
@@ -12914,7 +12914,7 @@ fn composer_cycle_mode(app: &mut App) -> bool {
             | CollaborationComposeTarget::PromptTopology { .. },
         ) => {
             app.set_hint(
-                "requests need a same-window peer — keystrokes only here",
+                "requests need a peer in the configured scope — keystrokes only here",
                 HintLevel::Warn,
             );
             None
@@ -26190,7 +26190,7 @@ mod tests {
                 BroadcastRow {
                     pane: "%2".into(),
                     label: "claude@%2".into(),
-                    outcome: Err("target \"pane:%2\" is not a peer in this tmux window".into()),
+                    outcome: Err("target \"pane:%2\" is not a peer".into()),
                 },
             ],
         };

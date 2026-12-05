@@ -596,7 +596,7 @@ explicitly rejects this request kind falls back to bounded client-side
 `collaboration_get` polling inside the same CLI/MCP call; it does not create
 model turns. All other errors remain errors and do not trigger the fallback.
 Identity is pinned to the registering agent session. `@alias` targets a unique
-live alias, while `role:<name>` succeeds only when exactly one live peer in the
+live alias, while explicit pane or alias selectors identify a live peer in the
 room carries that role.
 
 The causal/Work fields on `NewRequest` are additive and optional. A root

@@ -67,7 +67,7 @@ prompt = '''...'''            # context every agent in this pipeline gets
 [[pipeline.<name>.agent]]     # one per pane, at least one
 alias   = 'impl'              # unique within the pipeline; keys the pane diff
 program = 'codex'             # ONLY claude, codex, gemini, agy, or opencode
-role    = 'implementer'       # optional; peers address it as role:<role>
+role    = 'implementer'       # optional identity metadata
 task    = 'fix the reaper'    # optional; short label in `muxa work show`/`watch`
 prompt  = '...'               # optional; this agent's own instructions
 options = ['--model', 'x']    # optional; provider CLI arguments for this pane,
@@ -110,7 +110,7 @@ emits and `muxa work pipeline set --from-json` reads:
     {{
       "alias": "impl",                // REQUIRED, unique within the pipeline
       "program": "codex",             // REQUIRED: ONLY {programs}
-      "role": "implementer",          // or null; peers address it as role:<role>
+      "role": "implementer",          // or null; stored as identity metadata
       "task": "fix the reaper",       // or null; short label in `muxa work show`/`watch`
       "prompt": "this agent's own instructions",   // or null
       "options": [],                  // provider CLI arguments for this pane, replacing

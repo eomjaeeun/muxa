@@ -392,7 +392,7 @@ enum Cmd {
 
 #[derive(Debug, Subcommand)]
 enum MsgCmd {
-    /// Send to `peer`, `%N`, `@alias`, or `role:<role>`.
+    /// Send to `peer`, `%N`, or `@alias`.
     Send {
         target: String,
         body: String,
@@ -1516,7 +1516,7 @@ async fn cmd_peers(client: &Client, json: bool) -> Result<()> {
         room.unread_replies,
     );
     if room.peers.is_empty() {
-        println!("No collaboration peers in this window.");
+        println!("No collaboration peers are available in the configured scope.");
     } else {
         for peer in room.peers {
             println!(

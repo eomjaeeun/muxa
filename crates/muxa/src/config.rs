@@ -698,8 +698,7 @@ pub struct PipelineAgentConfig {
     pub alias: String,
     /// Allowlisted agent CLI: `claude`, `codex`, `gemini`, or `opencode`.
     pub program: String,
-    /// Collaboration role, recorded on the pane so peers can address it as
-    /// `role:<role>`.
+    /// Collaboration role, recorded on the pane as identity metadata.
     pub role: Option<String>,
     /// Short label shown in `muxa work show` and `muxa watch`.
     pub task: Option<String>,

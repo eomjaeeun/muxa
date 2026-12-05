@@ -6992,7 +6992,7 @@ mod tests {
         let queued = client
             .collaboration_send(
                 &sender,
-                "role:rust",
+                "@reviewer",
                 &NewRequest {
                     kind: collaboration::RequestKind::Question,
                     body: "obsolete question".into(),

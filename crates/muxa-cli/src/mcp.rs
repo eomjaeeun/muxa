@@ -67,7 +67,7 @@ const FLEET_REPLY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Sent to MCP hosts during initialization so collaboration is a first-class
 /// workflow rather than a capability the model has to infer from tool names.
-const MCP_SERVER_INSTRUCTIONS: &str = "muxa is your peer team control plane. Peer reach is tmux-window-scoped by default and may be host-wide when configured. \
+const MCP_SERVER_INSTRUCTIONS: &str = "muxa is your peer team control plane. Peer reach is window-scoped by default and may be host-wide when configured. \
     Use muxa_guide for the user's surface/agent launch preferences, muxa_room_context \
     for identity/peers, and muxa_collaboration_guide only when detailed collaboration \
     guidance is needed. Reserved @peer/@muxa-peer requests for new \
@@ -865,21 +865,21 @@ fn tool_definitions(config: &muxa::config::Config) -> Vec<Value> {
         }),
         json!({
             "name": "muxa_collaboration_guide",
-            "description": "Discover same-window peer agents and get concrete reviewer/subagent workflows. Call near the start of substantial work and again before finalizing important changes when an independent review could improve the result.",
+            "description": "Discover peer agents in the configured scope and get concrete reviewer/subagent workflows. Call near the start of substantial work and again before finalizing important changes when an independent review could improve the result.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
         }),
         json!({
             "name": "muxa_room_context",
-            "description": "Identify this agent and list collaboration peers in the configured scope (same tmux window by default, or host-wide), plus unread request and reply counts. Use the returned pane, alias, role, and state to choose an appropriate reviewer or delegated subagent.",
+            "description": "Identify this agent and list collaboration peers in the configured scope (window-scoped by default, or host-wide), plus unread request and reply counts. Use the returned pane, alias, role, and state to choose an appropriate reviewer or delegated subagent.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
         }),
         json!({
             "name": "muxa_call_peer",
-            "description": "Create a new natural colleague request for Muxa-reserved @peer/@muxa-peer routing. Deterministically selects a healthy same-window peer (or an explicit provider, @alias, role, or pane), optionally expands a registered Muxa /skill, sends one durable request, and optionally waits for its structured reply. Use muxa_peer_report instead when the user asks about an existing peer report, reply, findings, or conversation. Defaults to review + read_only. Set execute=true only after explicit user authorization. If no peer exists, the default result asks for confirmation; set spawn_if_missing=true only after the user explicitly approves creating a bypass-permission agent pane.",
+            "description": "Create a new natural colleague request for Muxa-reserved @peer/@muxa-peer routing. Deterministically selects a healthy peer in the configured scope (or an explicit provider, @alias, or pane), optionally expands a registered Muxa /skill, sends one durable request, and optionally waits for its structured reply. Use muxa_peer_report instead when the user asks about an existing peer report, reply, findings, or conversation. Defaults to review + read_only. Set execute=true only after explicit user authorization. If no peer exists, the default result asks for confirmation; set spawn_if_missing=true only after the user explicitly approves creating a bypass-permission agent pane.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string", "description": "Default auto. Accepts auto/peer, codex/claude/gemini/agy/opencode (with or without @), pane:%N/%N, @alias, or role:<name>." },
+                    "target": { "type": "string", "description": "Default auto. Accepts auto/peer, codex/claude/gemini/agy/opencode (with or without @), pane:%N/%N, or @alias." },
                     "intent": { "type": "string", "enum": ["review", "question", "task"], "description": "Default review." },
                     "body": { "type": "string", "description": "Request-specific instruction. Optional when skill is supplied." },
                     "skill": { "type": "string", "description": "Registered Muxa message skill name, with or without leading /. Its prompt is expanded before sending." },
@@ -914,7 +914,7 @@ fn tool_definitions(config: &muxa::config::Config) -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string", "description": "Optional report author filter: peer/auto/@muxa-peer, provider, pane id, @alias, or role:<name>. Default newest report from any peer." },
+                    "target": { "type": "string", "description": "Optional report author filter: peer/auto/@muxa-peer, provider, pane id, or @alias. Default newest report from any peer." },
                     "request_id": { "type": "string", "description": "Retrieve one exact prior Muxa request/reply instead of selecting the newest report." }
                 },
                 "additionalProperties": false
@@ -922,7 +922,7 @@ fn tool_definitions(config: &muxa::config::Config) -> Vec<Value> {
         }),
         json!({
             "name": "muxa_set_identity",
-            "description": "Replace this exact agent session's room-local alias and roles. Aliases enable @alias routing; roles enable role:<name> routing. An empty call clears identity.",
+            "description": "Replace this exact agent session's room-local alias and roles. Aliases enable @alias routing; roles are stored as advisory identity metadata. An empty call clears identity.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -934,11 +934,11 @@ fn tool_definitions(config: &muxa::config::Config) -> Vec<Value> {
         }),
         json!({
             "name": "muxa_send_message",
-            "description": "Send a durable request to a same-window peer. Use review + read_only for an independent critique before finalizing important work; question + read_only for focused analysis; task + execute + narrow paths for bounded, non-overlapping delegated edits. Attach typed air_artifacts when a validated AIR workflow, plan, or trace is the shared review context. Continue useful work, wait for the structured reply, and verify the result yourself. Targets: peer (only one peer), pane:%N, @alias, or role:<name> (only one matching role).",
+            "description": "Send a durable request to a peer in the configured scope. Use review + read_only for an independent critique before finalizing important work; question + read_only for focused analysis; task + execute + narrow paths for bounded, non-overlapping delegated edits. Attach typed air_artifacts when a validated AIR workflow, plan, or trace is the shared review context. Continue useful work, wait for the structured reply, and verify the result yourself. Targets: peer (only one peer), pane:%N, or @alias.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string", "description": "peer, pane:%N, %N, @alias, or role:<name>" },
+                    "target": { "type": "string", "description": "peer, pane:%N, %N, or @alias" },
                     "kind": { "type": "string", "enum": ["question", "review", "task", "notice"] },
                     "body": { "type": "string" },
                     "expects_reply": { "type": "boolean", "description": "Default true except notice." },
@@ -1662,11 +1662,9 @@ fn agent_status_summary(
 
 fn collaboration_guide(room: RoomContext, config: &muxa::config::Config) -> Value {
     let next_step = match room.peers.len() {
-        0 => "No peer is available. Continue locally or run another agent in this tmux window.",
+        0 => "No peer is available. Continue locally or run another agent in the configured scope.",
         1 => "One peer is available; target `peer` or its explicit pane id.",
-        _ => {
-            "Multiple peers are available; choose an explicit pane, @alias, or unique role:<name>."
-        }
+        _ => "Multiple peers are available; choose an explicit pane or @alias.",
     };
     json!({
         "purpose": "Use another live agent as an independent reviewer or a bounded delegated subagent to improve important work.",
@@ -1782,6 +1780,11 @@ async fn peer_report(client: &Client, args: &Value) -> Value {
     }
 
     let target = args.get("target").and_then(Value::as_str).unwrap_or("peer");
+    if let Some(role) = target.trim().strip_prefix("role:") {
+        return error_result(&format!(
+            "role targeting is not supported; to reach the agent named \"{role}\" use @{role}"
+        ));
+    }
     let requests = match client
         .collaboration_list(&origin, RequestMailbox::Sent)
         .await
@@ -1826,11 +1829,8 @@ fn peer_report_target_matches(peer: &Participant, target: &str) -> bool {
     if let Some(kind) = provider_kind(target) {
         return peer.agent_kind == kind;
     }
-    if let Some(role) = target.strip_prefix("role:") {
-        return peer
-            .roles
-            .iter()
-            .any(|value| value.eq_ignore_ascii_case(role));
+    if target.starts_with("role:") {
+        return false;
     }
     let alias = target
         .strip_prefix('@')
@@ -2429,25 +2429,9 @@ fn select_peer(
         }));
     }
     if let Some(role) = target.strip_prefix("role:") {
-        let matches = live
-            .iter()
-            .copied()
-            .filter(|peer| {
-                peer.roles
-                    .iter()
-                    .any(|value| value.eq_ignore_ascii_case(role))
-            })
-            .collect::<Vec<_>>();
-        return match matches.as_slice() {
-            [] => Err(format!("no eligible peer has role {role:?}")),
-            [peer] => Ok(Some(PeerSelection::registered(
-                (*peer).clone(),
-                format!("explicit role {role}"),
-            ))),
-            _ => Err(format!(
-                "role {role:?} matches multiple peers; use @alias or pane id"
-            )),
-        };
+        return Err(format!(
+            "role targeting is not supported; to reach the agent named \"{role}\" use @{role}"
+        ));
     }
     let alias = target
         .strip_prefix('@')
@@ -2464,7 +2448,7 @@ fn select_peer(
         .collect::<Vec<_>>();
     match matches.as_slice() {
         [] => Err(format!(
-            "no eligible peer matches {target:?}; use auto, a provider, @alias, role:<name>, or pane id"
+            "no eligible peer matches {target:?}; use auto, a provider, @alias, or pane id"
         )),
         [peer] => Ok(Some(PeerSelection::registered(
             (*peer).clone(),
@@ -4321,7 +4305,7 @@ mod tests {
     }
 
     #[test]
-    fn peer_report_filters_provider_alias_role_and_pane_without_github_inference() {
+    fn peer_report_filters_provider_alias_and_pane_without_github_inference() {
         let mut peer = peer_participant(AgentKind::ClaudeCode, "%12", AgentState::Idle);
         peer.alias = Some("reviewer".into());
         peer.roles = vec!["rust".into()];
@@ -4331,13 +4315,13 @@ mod tests {
         assert!(peer_report_target_matches(&peer, "@claude"));
         assert!(peer_report_target_matches(&peer, "pane:%12"));
         assert!(peer_report_target_matches(&peer, "@reviewer"));
-        assert!(peer_report_target_matches(&peer, "role:RUST"));
+        assert!(!peer_report_target_matches(&peer, "role:RUST"));
         assert!(!peer_report_target_matches(&peer, "@codex"));
         assert!(!peer_report_target_matches(&peer, "#2774"));
     }
 
     #[test]
-    fn peer_alias_and_role_selection_refuse_ambiguity() {
+    fn peer_alias_selection_and_role_targets_are_explicit() {
         let current = peer_participant(AgentKind::ClaudeCode, "%1", AgentState::Idle);
         let mut reviewer = peer_participant(AgentKind::Codex, "%2", AgentState::Idle);
         reviewer.alias = Some("reviewer".into());
@@ -4347,9 +4331,10 @@ mod tests {
         let room = peer_room(current, vec![reviewer, other]);
 
         assert_eq!(select_peer(&room, "@reviewer").unwrap().unwrap().pane, "%2");
-        assert!(select_peer(&room, "role:rust")
-            .unwrap_err()
-            .contains("multiple peers"));
+        assert_eq!(
+            select_peer(&room, "role:rust").unwrap_err(),
+            "role targeting is not supported; to reach the agent named \"rust\" use @rust"
+        );
     }
 
     #[test]

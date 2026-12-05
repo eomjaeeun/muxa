@@ -121,7 +121,7 @@ argument로 발신 pane을 임의 지정하지 않습니다.
 - 같은 `(tmux socket, stable window id)`를 공유하는 agent가 한 room입니다.
 - agent가 정확히 둘이면 상대를 `peer`로 지정할 수 있습니다.
 - 셋 이상이면 `@claude`처럼 handle로, 없으면 `%12` / `pane:%12`로 지정합니다.
-- identity를 등록한 agent는 `@reviewer` 또는 `role:rust`처럼 지정할 수 있습니다.
+- identity를 등록한 agent는 `@reviewer`처럼 지정할 수 있습니다.
 - `scope = "window"`에서는 다른 window의 pane을 거부합니다. `scope = "host"`는
   명시적 `pane:%12` 대상을 다른 window/session까지 넓힙니다.
 - 요청은 pane뿐 아니라 현재 agent session에도 고정됩니다. pane을 새 agent가
@@ -160,13 +160,13 @@ muxa identity set --alias reviewer --role review --role rust
 muxa identity show
 
 muxa msg send @reviewer "auth 변경을 검토해 주세요" --kind review
-muxa msg send role:rust "이 lifetime 오류의 원인을 찾아 주세요"
+muxa msg send @reviewer "이 lifetime 오류의 원인을 찾아 주세요"
 
 muxa identity clear
 ```
 
 alias는 live peer 사이에서 room-local unique이며 32자 이하 slug입니다. role은
-여러 agent가 공유할 수 있지만 `role:<name>`과 일치하는 peer가 둘 이상이면
+여러 agent가 공유할 수 있지만 alias가 중복되면
 오배송을 피하기 위해 요청을 거부합니다. 이 경우 `@alias`나 pane을 명시하세요.
 
 ## CLI
@@ -265,7 +265,7 @@ watch composer는 `? QUESTION`, `◆ REVIEW`, `▶ TASK`, `! NOTICE`를 서로 �
 | Tool | 역할 |
 | --- | --- |
 | `muxa_collaboration_guide` | reviewer/question/subagent/AIR 전달의 권장 계약 조회 |
-| `muxa_room_context` | self, same-window peers, unread count 조회 |
+| `muxa_room_context` | self, scope 내 peers, unread count 조회 |
 | `muxa_call_peer` | 등록 스킬 확장, peer 선택, durable 요청, 선택적 응답 대기, 확인 후 agent 생성 |
 | `muxa_peer_report` | 이전 peer 요청의 최신 완료 보고 또는 정확한 request id 조회 |
 | `muxa_set_identity` | 현재 agent session의 room-local alias/roles 교체 |
@@ -279,7 +279,7 @@ watch composer는 `? QUESTION`, `◆ REVIEW`, `▶ TASK`, `! NOTICE`를 서로 �
 ## Agent 대화에서 자연스럽게 호출하기
 
 `muxa mcp`에 연결된 Claude나 Codex agent는 `@peer`와 `@muxa-peer`를 Muxa 협업
-전용 표현으로 취급합니다. `@codex` 같은 provider, 고유한 `@alias`, `role:name`,
+전용 표현으로 취급합니다. `@codex` 같은 provider, 고유한 `@alias`,
 또는 자연어로 동료에게 새 작업을 요청하는 표현은 `muxa_call_peer`로 변환합니다.
 `/name`으로 등록 스킬을 함께 지정할 수 있습니다.
 

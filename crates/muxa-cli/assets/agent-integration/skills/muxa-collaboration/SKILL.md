@@ -7,7 +7,7 @@ description: Coordinate coding agents through Muxa MCP and its tmux workspace, w
 
 Use the connected Muxa MCP tools to coordinate bounded work and retain ownership
 of the final result. Consult `muxa_guide` for the user's launch preferences and
-`muxa_room_context` for identity, same-window peers, and unread messages. Retrieve
+`muxa_room_context` for identity, scoped peers, and unread messages. Retrieve
 `muxa_collaboration_guide` when you need the runtime's detailed contract. Tool
 schemas and returned IDs describe the currently installed capabilities.
 

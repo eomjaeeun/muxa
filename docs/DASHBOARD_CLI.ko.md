@@ -123,7 +123,7 @@ window에 agent가 하나도 없다면 같은 window의 새 pane에서 하나 �
 `[collaboration].scope = "host"`를 따라 다른 window로 넘어가지 않습니다. 협업
 불가 안내가 나오면 `[collaboration].enabled` 설정과 muxad 재시작 여부를
 확인하세요. 내부적으로 muxad가 사람이 호출한 pane을 provenance로 남기고
-CLI/MCP와 같은 same-window 경계를 유지합니다.
+CLI/MCP와 같은 설정된 scope 경계를 유지합니다.
 
 ## ACT/WACT
 

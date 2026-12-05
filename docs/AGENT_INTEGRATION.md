@@ -57,7 +57,7 @@ moves Muxa's entry point when that changes.
 ## Collaboration and preferences
 
 The skill teaches Workspace/session, Work Run/window, and Agent/pane bindings;
-same-window peer discovery; review and delegated implementation contracts;
+scoped peer discovery; review and delegated implementation contracts;
 durable request IDs; inbox/reply handling; and verified integration. Pane layout
 does not isolate files: concurrent writers need disjoint paths or worktrees.
 

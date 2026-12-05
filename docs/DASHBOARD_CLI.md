@@ -127,7 +127,7 @@ If the window has no agent at all, start one in another pane of it — unlike
 `[collaboration].scope = "host"` to other windows. If collaboration says it is
 unavailable, check that `[collaboration].enabled` is set and that muxad has
 been restarted since. Under the hood muxad records the pane you dialled from as
-provenance and keeps the same-window boundary used by the CLI and MCP helpers.
+provenance and keeps the configured scope used by the CLI and MCP helpers.
 
 ## ACT/WACT
 

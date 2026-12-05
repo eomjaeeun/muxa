@@ -584,7 +584,7 @@ pub struct PaneInfo {
     /// `@muxa_agent_role` — the role a muxa-managed launch stamped on this
     /// pane (`implementer`, `reviewer`, ...). Declared by the launcher, not
     /// self-registered by the agent, so it survives the window before the
-    /// agent's first hook and lets `role:` routing resolve a pipeline peer.
+    /// agent's first hook and preserves the pipeline role metadata.
     /// `None` for unmanaged panes and non-tmux backends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_role: Option<String>,
@@ -1537,7 +1537,7 @@ mod tests {
     }
 
     /// `PANE_FMT` asked tmux for `@muxa_agent_role` long before anything kept
-    /// it, so `role:` routing had nothing to match and pipeline peers were
+    /// it, so pipeline role metadata had nothing to match and pipeline peers were
     /// unaddressable. Both columns are now retained.
     /// These three fields are additive on the wire, and `PaneInfo` crosses it:
     /// pane snapshots go CLI → daemon over IPC and host → host over the fleet

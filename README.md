@@ -229,8 +229,8 @@ conversation. The agent maps the mention to Muxa's durable peer-call tool:
 `@peer` and `@muxa-peer` are reserved for Muxa collaboration. New requests use
 the peer-call tool; references to an existing peer report use the durable
 mailbox report tool and never imply a GitHub PR without an explicit PR reference.
-`@peer` chooses a healthy same-window agent deterministically; `@claude`,
-`@codex`, `@gemini`, `@alias`, and `role:name` narrow the target. Calls default
+`@peer` chooses a healthy agent in the configured scope; `@claude`,
+`@codex`, `@gemini`, and `@alias` narrow the target. Calls default
 to `REVIEW · READ-ONLY`. Executing changes requires an explicit task
 authorization, and creating a new agent pane requires a separate confirmation.
 Restart an already-running agent after upgrading Muxa or changing registered
@@ -289,7 +289,7 @@ the tour. `--print` emits the same sixteen-step workflow without starting tmux.
 | `muxa status-line [--pane %N]` | tmux status-line output. |
 | `muxa peek [--plain] [--expanded]` | Per-pane overlay for the current tmux window; `--plain` prints it as text. The overlay is a tmux popup, so where nothing can draw one — a front-end that attaches no client (cmux), or a control-mode client (`tmux -CC` — amux, iTerm2) — peek prints the text report instead and says why on stderr. |
 | `muxa recap [--pane %N]` | Recent prompts from retained disk history. |
-| `muxa peers` / `muxa identity` / `muxa msg` | Discover and name same-window agents, then exchange durable request/reply messages. |
+| `muxa peers` / `muxa identity` / `muxa msg` | Discover and name scoped agents, then exchange durable request/reply messages. |
 | `muxa skill add/list/show/remove` | Manage reusable `/` prompt templates for watch/dashboard messages, watch ask, and MCP peer calls. |
 | `muxa host add/list/label/annotate/doctor` | Manage physical SSH nodes and Kubernetes-style labels/annotations. |
 | `muxa fleet status/watch/capture/send/attach` | Central host → session → window → pane(agent) observation and control. |

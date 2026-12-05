@@ -270,7 +270,7 @@ them.
 
 The pipeline's `prompt` is context every agent needs, stated once; each
 agent's own `prompt` is appended to it. `role` is recorded on the pane too,
-so peers can address an agent as `role:reviewer` through the collaboration
+so the agent's role metadata is available alongside its collaboration identity
 layer.
 
 `layout` is applied only after every pane exists — splitting a window

@@ -545,7 +545,7 @@
 # [[pipeline.triad.agent]]
 # alias   = 'plan'
 # program = 'codex'               # claude | codex | gemini | agy | opencode
-# role    = 'planner'             # peers can address it as role:planner
+# role    = 'planner'             # optional identity metadata
 # prompt  = 'You own the approach. Write the plan first; do not edit code.'
 
 # [[pipeline.triad.agent]]
