@@ -482,6 +482,13 @@ pub enum WakeDeliveryState {
     PromptWritten,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelClaimWatch {
+    pub attempt: u8,
+    #[serde(with = "time::serde::rfc3339")]
+    pub sent_at: OffsetDateTime,
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestMailbox {
@@ -589,6 +596,8 @@ pub struct CollaborationRequest {
     pub claimed_at: Option<OffsetDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_delivery: Option<WakeDeliveryState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_claim_watch: Option<ChannelClaimWatch>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1548,7 +1557,10 @@ impl CollaborationStore {
     ) -> (u64, tokio::sync::mpsc::UnboundedReceiver<String>) {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let id = self.next_channel_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut channels = self.channels.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut channels = self
+            .channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         channels.retain(|sub| sub.origin.pane != origin.pane || sub.origin.socket != origin.socket);
         channels.push(ChannelSubscriber {
             id,
@@ -2267,6 +2279,7 @@ impl CollaborationStore {
             created_at: now,
             claimed_at: None,
             wake_delivery: None,
+            channel_claim_watch: None,
             notified_at: None,
             reply_notified_at: None,
             reply_read_at: None,
@@ -2314,6 +2327,7 @@ impl CollaborationStore {
                             RequestStatus::Completed
                         };
                         request.claimed_at = Some(now);
+                        request.channel_claim_watch = None;
                         changed = true;
                     } else if request.wake_delivery.take().is_some() {
                         // A direct wake was prepared but the recipient pulled
@@ -2365,6 +2379,7 @@ impl CollaborationStore {
                 pin_pending_recipient(request, caller);
                 request.status = RequestStatus::Claimed;
                 request.claimed_at = Some(OffsetDateTime::now_utc());
+                request.channel_claim_watch = None;
                 request.wake_delivery = Some(WakeDeliveryState::Prepared);
                 Some(request.clone())
             }
@@ -2459,6 +2474,7 @@ impl CollaborationStore {
             }
             pin_pending_recipient(request, caller);
             request.status = status;
+            request.channel_claim_watch = None;
             request.reply = Some(CollaborationReply {
                 status,
                 body,
@@ -2474,6 +2490,108 @@ impl CollaborationStore {
         }
         self.publish_change();
         Ok(updated)
+    }
+
+    pub async fn set_channel_claim_watch(
+        &self,
+        request_id: &str,
+        attempt: u8,
+        sent_at: OffsetDateTime,
+    ) -> Result<(), CollaborationError> {
+        let _transaction = self.transaction_lock.lock().await;
+        let changed = {
+            let mut requests = self.requests.write().await;
+            requests.get_mut(request_id).and_then(|request| {
+                (request.status == RequestStatus::Queued).then(|| {
+                    request.channel_claim_watch = Some(ChannelClaimWatch { attempt, sent_at });
+                    request.clone()
+                })
+            })
+        };
+        if let Some(changed) = changed {
+            self.persist_requests(std::slice::from_ref(&changed))?;
+            self.publish_change();
+        }
+        Ok(())
+    }
+
+    pub async fn queued_channel_claim_watches(&self) -> Vec<CollaborationRequest> {
+        let _transaction = self.transaction_lock.lock().await;
+        self.requests
+            .read()
+            .await
+            .values()
+            .filter(|request| {
+                request.status == RequestStatus::Queued && request.channel_claim_watch.is_some()
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub async fn clear_channel_claim_watch(
+        &self,
+        request_id: &str,
+    ) -> Result<(), CollaborationError> {
+        let _transaction = self.transaction_lock.lock().await;
+        let changed = {
+            let mut requests = self.requests.write().await;
+            requests
+                .get_mut(request_id)
+                .and_then(|request| request.channel_claim_watch.take().map(|_| request.clone()))
+        };
+        if let Some(changed) = changed {
+            self.persist_requests(std::slice::from_ref(&changed))?;
+            self.publish_change();
+        }
+        Ok(())
+    }
+
+    /// End a queued request when the recipient failed to claim it after the
+    /// daemon's delivery attempts. The reply remains unread so the sender's
+    /// normal reply-ready wake can report the failure.
+    pub async fn fail_delivery(
+        &self,
+        request_id: &str,
+        recipient_label: &str,
+        deliveries: u8,
+        reason: &str,
+    ) -> Result<Option<CollaborationRequest>, CollaborationError> {
+        self.ensure_enabled()?;
+        let _transaction = self.transaction_lock.lock().await;
+        let previous = self.requests.read().await.clone();
+        let failed = {
+            let mut requests = self.requests.write().await;
+            let Some(request) = requests.get_mut(request_id) else {
+                return Ok(None);
+            };
+            if request.status != RequestStatus::Queued {
+                return Ok(None);
+            }
+            let body = format!(
+                "전달 실패: {recipient_label} did not claim the request with muxa_inbox after {deliveries} deliveries ({reason})"
+            );
+            request.status = RequestStatus::Failed;
+            request.channel_claim_watch = None;
+            request.reply = Some(CollaborationReply {
+                status: RequestStatus::Failed,
+                body,
+                artifacts: Vec::new(),
+                air_artifacts: Vec::new(),
+                at: OffsetDateTime::now_utc(),
+            });
+            request.clone()
+        };
+        if let Err(error) = self.persist_requests(std::slice::from_ref(&failed)) {
+            *self.requests.write().await = previous;
+            return Err(error);
+        }
+        tracing::warn!(
+            request_id,
+            recipient = recipient_label,
+            "collaboration request delivery failed"
+        );
+        self.publish_change();
+        Ok(Some(failed))
     }
 
     pub async fn get_for(
@@ -2707,6 +2825,7 @@ impl CollaborationStore {
                 }
                 _ => return Err(CollaborationError::AlreadyTerminal(request_id.to_string())),
             }
+            request.channel_claim_watch = None;
             request.clone()
         };
         if let Err(error) = self.persist_requests(std::slice::from_ref(&cancelled)) {
@@ -6692,6 +6811,105 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn old_json_without_channel_claim_watch_deserializes() {
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let request = mailbox
+            .create(
+                participant("%1", "sender"),
+                participant("%2", "recipient"),
+                NewRequest {
+                    body: "old payload".into(),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut payload = serde_json::to_value(request).unwrap();
+        payload
+            .as_object_mut()
+            .unwrap()
+            .remove("channel_claim_watch");
+        let loaded: CollaborationRequest = serde_json::from_value(payload).unwrap();
+        assert!(loaded.channel_claim_watch.is_none());
+    }
+
+    #[tokio::test]
+    async fn reload_restores_only_queued_channel_claim_watches() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = CollaborationOptions {
+            path: Some(dir.path().join("collaboration.json")),
+            ..CollaborationOptions::default()
+        };
+        let recipient = participant("%2", "recipient");
+        let mailbox = CollaborationStore::load(options.clone()).await.unwrap();
+        let watched = mailbox
+            .create(
+                participant("%1", "sender"),
+                recipient.clone(),
+                NewRequest {
+                    body: "watched".into(),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        mailbox
+            .set_channel_claim_watch(&watched.id, 2, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        let notified = mailbox
+            .create(
+                participant("%1", "sender"),
+                participant("%3", "notified"),
+                NewRequest {
+                    body: "notified".into(),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        mailbox.mark_notified(&notified.id).await.unwrap();
+        let claimed = mailbox
+            .create(
+                participant("%1", "sender"),
+                participant("%4", "claimed"),
+                NewRequest {
+                    body: "claimed".into(),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        mailbox
+            .set_channel_claim_watch(&claimed.id, 2, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        mailbox
+            .claim_for(&participant("%4", "claimed"))
+            .await
+            .unwrap();
+        drop(mailbox);
+
+        let reloaded = CollaborationStore::load(options).await.unwrap();
+        let restored_watches = reloaded.queued_channel_claim_watches().await;
+        assert_eq!(restored_watches.len(), 1);
+        assert_eq!(restored_watches[0].id, watched.id);
+        assert_eq!(restored_watches[0].channel_claim_watch.unwrap().attempt, 2);
+        assert!(reloaded
+            .get_for(&participant("%3", "notified"), &notified.id)
+            .await
+            .unwrap()
+            .channel_claim_watch
+            .is_none());
+        assert!(reloaded
+            .get_for(&participant("%4", "claimed"), &claimed.id)
+            .await
+            .unwrap()
+            .channel_claim_watch
+            .is_none());
     }
 
     #[tokio::test]

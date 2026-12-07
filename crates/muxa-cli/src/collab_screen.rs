@@ -624,6 +624,7 @@ mod tests {
             created_at: OffsetDateTime::now_utc(),
             claimed_at: None,
             wake_delivery: None,
+            channel_claim_watch: None,
             notified_at: None,
             reply_notified_at: None,
             reply_read_at: None,

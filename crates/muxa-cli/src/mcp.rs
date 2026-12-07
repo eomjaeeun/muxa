@@ -4855,13 +4855,19 @@ mod tests {
             "--model",
             "opus",
         ])));
-        assert!(argv_enables_muxa_channel(&argv(&["claude", "--channels=server:other,server:muxa"])));
+        assert!(argv_enables_muxa_channel(&argv(&[
+            "claude",
+            "--channels=server:other,server:muxa"
+        ])));
         assert!(!argv_enables_muxa_channel(&argv(&[
             "claude",
             "--dangerously-load-development-channels",
             "server:chtest",
         ])));
-        assert!(!argv_enables_muxa_channel(&argv(&["claude", "server:muxa"])));
+        assert!(!argv_enables_muxa_channel(&argv(&[
+            "claude",
+            "server:muxa"
+        ])));
         assert!(!argv_enables_muxa_channel(&argv(&[
             "claude",
             "--channels",

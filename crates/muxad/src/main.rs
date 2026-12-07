@@ -60,6 +60,7 @@ const SHUTDOWN_TASK_TIMEOUT_SECONDS: u64 = 2;
 const COLLABORATION_WAKE_RECONCILE_SECONDS: u64 = 30;
 /// How often tracked channel pushes are checked for a started turn.
 const COLLABORATION_CHANNEL_SETTLE_SECONDS: u64 = 5;
+const COLLABORATION_CHANNEL_RECOVERY_GRACE_SECONDS: i64 = 60;
 /// Carries the daemon image identity across an in-place re-exec.
 const RESTART_GENERATION_ENV: &str = "MUXA_RESTART_GENERATION";
 /// Safety-net rescan for the automation engine. Arming is normally driven by
@@ -1511,6 +1512,14 @@ fn spawn_collaboration_waker_task(
     let mut channel = ChannelDelivery::from_config(cfg);
     Some(tokio::spawn(async move {
         let mut wake_inflight = HashSet::new();
+        let recovered = collaboration.queued_channel_claim_watches().await;
+        channel.restore_claim_watches(recovered);
+        if channel.has_pending() {
+            tracing::info!(
+                count = channel.pending.len(),
+                "recovered channel claim watches"
+            );
+        }
         wake_idle_collaboration_peers_with_channel(
             &collaboration,
             &store,
@@ -1568,7 +1577,7 @@ fn spawn_collaboration_waker_task(
                     wake_inflight.clear();
                     true
                 },
-                _ = channel_settle.tick(), if !channel.pending.is_empty() => {
+                _ = channel_settle.tick(), if channel.has_pending() => {
                     settle_channel_deliveries(&collaboration, &store, &backends, &mut channel)
                         .await;
                     false
@@ -1658,9 +1667,14 @@ struct ChannelDelivery {
 }
 
 struct PendingChannelDelivery {
+    request_id: Option<String>,
     recipient: muxa::collaboration::Participant,
     text: String,
     sent_at: time::OffsetDateTime,
+    attempt: u8,
+    turn_started: bool,
+    fallback_typed: bool,
+    recovery_deadline: Option<time::OffsetDateTime>,
 }
 
 impl ChannelDelivery {
@@ -1692,19 +1706,89 @@ impl ChannelDelivery {
         if !self.enabled || !collaboration.push_channel(recipient, text) {
             return false;
         }
-        tracing::debug!(pane = recipient.pane, "collaboration wake delivered through channel");
+        tracing::debug!(
+            pane = recipient.pane,
+            "collaboration wake delivered through channel"
+        );
         self.pending.push(PendingChannelDelivery {
+            request_id: None,
             recipient: recipient.clone(),
             text: text.to_string(),
             sent_at: time::OffsetDateTime::now_utc(),
+            attempt: 1,
+            turn_started: false,
+            fallback_typed: false,
+            recovery_deadline: None,
         });
         true
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn push_claim_notice(
+        &mut self,
+        collaboration: &CollaborationStore,
+        recipient: &muxa::collaboration::Participant,
+        request_id: &str,
+        text: &str,
+    ) -> bool {
+        if !self.enabled || !collaboration.push_channel(recipient, text) {
+            return false;
+        }
+        tracing::debug!(
+            pane = recipient.pane,
+            request_id,
+            "claim notice delivered through channel"
+        );
+        self.track_claim_notice(request_id, recipient, text);
+        true
+    }
+
+    fn track_claim_notice(
+        &mut self,
+        request_id: &str,
+        recipient: &muxa::collaboration::Participant,
+        text: &str,
+    ) {
+        self.pending.push(PendingChannelDelivery {
+            request_id: Some(request_id.to_string()),
+            recipient: recipient.clone(),
+            text: text.to_string(),
+            sent_at: time::OffsetDateTime::now_utc(),
+            attempt: 1,
+            turn_started: false,
+            fallback_typed: false,
+            recovery_deadline: None,
+        });
+    }
+
+    fn restore_claim_watches(&mut self, requests: Vec<CollaborationRequest>) {
+        let deadline = time::OffsetDateTime::now_utc()
+            + time::Duration::seconds(COLLABORATION_CHANNEL_RECOVERY_GRACE_SECONDS);
+        for request in requests {
+            let Some(watch) = request.channel_claim_watch else {
+                continue;
+            };
+            self.pending.push(PendingChannelDelivery {
+                request_id: Some(request.id.clone()),
+                recipient: request.to.clone(),
+                text: claim_notice_prompt(&request),
+                sent_at: watch.sent_at,
+                attempt: watch.attempt,
+                turn_started: false,
+                fallback_typed: false,
+                recovery_deadline: Some(deadline),
+            });
+        }
     }
 }
 
 /// Settle tracked channel pushes: a recipient that left Idle or recorded a
 /// prompt after the push took it; one still untouched after the grace period
 /// never saw it, so its channel is marked unusable and the text is typed.
+#[allow(clippy::too_many_lines)]
 async fn settle_channel_deliveries(
     collaboration: &CollaborationStore,
     store: &muxa::SharedStore,
@@ -1717,39 +1801,227 @@ async fn settle_channel_deliveries(
     let agents = store.snapshot().await;
     let now = time::OffsetDateTime::now_utc();
     let grace = time::Duration::try_from(channel.grace).unwrap_or(time::Duration::seconds(20));
+    let mut pending = std::mem::take(&mut channel.pending);
+    let mut keep = Vec::new();
     let mut fallbacks = Vec::new();
-    channel.pending.retain(|pending| {
+    let mut retries = Vec::new();
+    for mut delivery in pending.drain(..) {
+        let claim_watch = delivery.request_id.is_some();
+        if let Some(request_id) = delivery.request_id.as_deref() {
+            let Ok(request) = collaboration.get_for(&delivery.recipient, request_id).await else {
+                if let Err(error) = collaboration.clear_channel_claim_watch(request_id).await {
+                    tracing::warn!(request_id, %error, "failed to clear channel claim watch");
+                }
+                continue;
+            };
+            if request.status != muxa::collaboration::RequestStatus::Queued {
+                continue;
+            }
+        }
         let Some(agent) = agents.iter().find(|agent| {
-            agent.pane.as_deref() == Some(pending.recipient.pane.as_str())
-                && agent.session_id == pending.recipient.agent_session_id
+            agent.pane.as_deref() == Some(delivery.recipient.pane.as_str())
+                && agent.session_id == delivery.recipient.agent_session_id
         }) else {
-            // The recipient is gone; nothing left to prove or retype.
-            return false;
+            if claim_watch {
+                if delivery
+                    .recovery_deadline
+                    .is_some_and(|deadline| now < deadline)
+                {
+                    keep.push(delivery);
+                } else if let Some(request_id) = delivery.request_id.as_deref() {
+                    if let Err(error) = collaboration.clear_channel_claim_watch(request_id).await {
+                        tracing::warn!(request_id, %error, "failed to clear channel claim watch");
+                    }
+                }
+            }
+            continue;
         };
-        let started = agent.state != muxa::AgentState::Idle
+        let observed_started = agent.state != muxa::AgentState::Idle
             || agent
                 .last_prompt_at
-                .is_some_and(|prompt_at| prompt_at >= pending.sent_at);
-        if started {
-            return false;
+                .is_some_and(|prompt_at| prompt_at >= delivery.sent_at)
+            || delivery.turn_started;
+        if observed_started {
+            delivery.turn_started = true;
         }
-        if now - pending.sent_at < grace {
-            return true;
+        let recovered_deadline = delivery.recovery_deadline;
+        let recovery_expired = recovered_deadline.is_some_and(|deadline| now >= deadline);
+        if let Some(deadline) = delivery.recovery_deadline {
+            if !delivery.turn_started
+                && channel.enabled
+                && agent.state == muxa::AgentState::Idle
+                && collaboration.has_usable_channel(&delivery.recipient)
+                && collaboration.push_channel(&delivery.recipient, &delivery.text)
+            {
+                delivery.sent_at = now;
+                delivery.recovery_deadline = None;
+                if let Some(request_id) = delivery.request_id.as_deref() {
+                    persist_channel_claim_watch(collaboration, request_id, delivery.attempt, now)
+                        .await;
+                }
+                keep.push(delivery);
+                continue;
+            }
+            if now < deadline && !delivery.turn_started {
+                keep.push(delivery);
+                continue;
+            }
+            if now >= deadline {
+                delivery.recovery_deadline = None;
+            }
         }
-        fallbacks.push((pending.recipient.clone(), pending.text.clone()));
-        false
-    });
-    for (recipient, text) in fallbacks {
+        if !claim_watch && observed_started {
+            continue;
+        }
+        if delivery.turn_started {
+            if claim_watch && agent.state == muxa::AgentState::Idle {
+                if delivery.attempt >= 2 {
+                    if delivery.request_id.is_some() {
+                        if let Some(delivery) = fail_delivery_or_keep(
+                            collaboration,
+                            delivery,
+                            "turn ended without claiming",
+                        )
+                        .await
+                        {
+                            keep.push(delivery);
+                        }
+                    }
+                    continue;
+                }
+                delivery.sent_at = now;
+                delivery.attempt = 2;
+                delivery.turn_started = false;
+                // A recovered watch may retry immediately, but if its channel
+                // is still disconnected, do not type until recovery grace has
+                // elapsed.
+                delivery.recovery_deadline = recovered_deadline;
+                retries.push(delivery);
+                continue;
+            }
+            keep.push(delivery);
+            continue;
+        }
+        if delivery
+            .recovery_deadline
+            .is_some_and(|deadline| now < deadline)
+            || (!recovery_expired && now - delivery.sent_at < grace)
+        {
+            keep.push(delivery);
+            continue;
+        }
+        if claim_watch && delivery.fallback_typed {
+            keep.push(delivery);
+            continue;
+        }
+        fallbacks.push(delivery);
+    }
+    channel.pending = keep;
+    for mut delivery in fallbacks {
         tracing::warn!(
-            pane = recipient.pane,
+            pane = delivery.recipient.pane,
             "channel delivery started no turn; marking channel unusable and typing instead",
         );
-        collaboration.mark_channel_unusable(&recipient);
-        let (sent, submitted) = send_collaboration_wake(&recipient, &text, backends).await;
-        tracing::debug!(pane = recipient.pane, sent, submitted, "typed channel fallback");
+        collaboration.mark_channel_unusable(&delivery.recipient);
+        let (sent, submitted) =
+            send_collaboration_wake(&delivery.recipient, &delivery.text, backends).await;
+        tracing::debug!(
+            pane = delivery.recipient.pane,
+            sent,
+            submitted,
+            "typed channel fallback"
+        );
+        if delivery.request_id.is_some() && submitted {
+            delivery.sent_at = now;
+            delivery.turn_started = false;
+            delivery.fallback_typed = true;
+            channel.pending.push(delivery);
+        } else if delivery.request_id.is_some() {
+            if let Some(delivery) =
+                fail_delivery_or_keep(collaboration, delivery, "typed fallback was not submitted")
+                    .await
+            {
+                channel.pending.push(delivery);
+            }
+        }
+    }
+    for mut delivery in retries {
+        let delivered_through_channel =
+            channel.enabled && collaboration.push_channel(&delivery.recipient, &delivery.text);
+        if !delivered_through_channel
+            && delivery
+                .recovery_deadline
+                .is_some_and(|deadline| now < deadline)
+        {
+            delivery.attempt = 1;
+            delivery.turn_started = true;
+            channel.pending.push(delivery);
+            continue;
+        }
+        let submitted = if delivered_through_channel {
+            true
+        } else {
+            send_collaboration_wake(&delivery.recipient, &delivery.text, backends)
+                .await
+                .1
+        };
+        if submitted {
+            delivery.sent_at = now;
+            delivery.turn_started = false;
+            delivery.fallback_typed = !delivered_through_channel;
+            delivery.recovery_deadline = None;
+            if let Some(request_id) = delivery.request_id.as_deref() {
+                persist_channel_claim_watch(collaboration, request_id, delivery.attempt, now).await;
+            }
+            channel.pending.push(delivery);
+        } else if delivery.request_id.is_some() {
+            if let Some(delivery) =
+                fail_delivery_or_keep(collaboration, delivery, "retry was not submitted").await
+            {
+                channel.pending.push(delivery);
+            }
+        }
     }
 }
 
+async fn fail_delivery_or_keep(
+    collaboration: &CollaborationStore,
+    delivery: PendingChannelDelivery,
+    reason: &str,
+) -> Option<PendingChannelDelivery> {
+    let request_id = delivery.request_id.as_deref()?;
+    match collaboration
+        .fail_delivery(
+            request_id,
+            &delivery.recipient.label(),
+            delivery.attempt,
+            reason,
+        )
+        .await
+    {
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(request_id, %error, "failed to persist channel delivery failure");
+            Some(delivery)
+        }
+    }
+}
+
+async fn persist_channel_claim_watch(
+    collaboration: &CollaborationStore,
+    request_id: &str,
+    attempt: u8,
+    sent_at: time::OffsetDateTime,
+) {
+    if let Err(error) = collaboration
+        .set_channel_claim_watch(request_id, attempt, sent_at)
+        .await
+    {
+        tracing::warn!(request_id, %error, "failed to persist channel claim watch");
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 async fn wake_idle_collaboration_peers_with_channel(
     collaboration: &CollaborationStore,
     store: &muxa::SharedStore,
@@ -1787,37 +2059,51 @@ async fn wake_idle_collaboration_peers_with_channel(
         if wake_inflight.contains(&wake_key) {
             continue;
         }
-        let direct_wake = collaboration_wake_includes_body(wake_payload, &request);
-        if direct_wake && direct_wake_body_is_terminal_safe(&request.body) {
-            if deliver_full_collaboration_request(
+        let claim_prompt = claim_notice_prompt(&request);
+        let typed_prompt = format!(
+            "[muxa:{}] New {:?} request {}. Claim/read it with muxa_inbox (MCP) or `muxa msg inbox --json`; honor kind/work_mode/paths, then respond with muxa_reply or `muxa msg reply`.",
+            request.id, request.kind, collaboration_request_source(&request),
+        );
+        let (sent, submitted) = if request.status == muxa::collaboration::RequestStatus::Queued
+            && channel.enabled
+            && collaboration.has_usable_channel(recipient)
+        {
+            if channel.push_claim_notice(collaboration, recipient, &request.id, &claim_prompt) {
+                if let Some(sent_at) = channel.pending.last().map(|delivery| delivery.sent_at) {
+                    if let Err(error) = collaboration
+                        .set_channel_claim_watch(&request.id, 1, sent_at)
+                        .await
+                    {
+                        tracing::warn!(request_id = request.id, %error, "failed to persist channel claim watch");
+                    }
+                }
+                (true, true)
+            } else {
+                (false, false)
+            }
+        } else if collaboration_wake_includes_body(wake_payload, &request)
+            && direct_wake_body_is_terminal_safe(&request.body)
+        {
+            let delivered = deliver_full_collaboration_request(
                 collaboration,
                 recipient,
                 &request,
                 backends,
                 channel,
             )
-            .await
-            {
+            .await;
+            if delivered {
                 wake_inflight.insert(wake_key);
             }
             continue;
-        }
-        if direct_wake {
-            tracing::debug!(
-                request_id = request.id,
-                "direct wake body contains terminal control characters; using mailbox notice",
-            );
-        }
-        let prompt = format!(
-            "[muxa:{}] New {:?} request {}. Claim/read it with muxa_inbox (MCP) or `muxa msg inbox --json`; honor kind/work_mode/paths, then respond with muxa_reply or `muxa msg reply`.",
-            request.id,
-            request.kind,
-            collaboration_request_source(&request),
-        );
-        let (sent, submitted) = if channel.try_push(collaboration, recipient, &prompt) {
-            (true, true)
         } else {
-            send_collaboration_wake(recipient, &prompt, backends).await
+            if collaboration_wake_includes_body(wake_payload, &request) {
+                tracing::debug!(
+                    request_id = request.id,
+                    "direct wake body contains terminal control characters; using mailbox notice",
+                );
+            }
+            send_collaboration_wake(recipient, &typed_prompt, backends).await
         };
         if submitted {
             wake_inflight.insert(wake_key);
@@ -1844,6 +2130,15 @@ async fn wake_idle_collaboration_peers_with_channel(
         wake_inflight,
     )
     .await;
+}
+
+fn claim_notice_prompt(request: &CollaborationRequest) -> String {
+    format!(
+        "[muxa:{}] New {:?} request {}. Claim/read it with muxa_inbox (MCP) or `muxa msg inbox --json`; the request is delivered only once claimed, and ending the turn without claiming it counts as a failed delivery. Honor kind/work_mode/paths, then respond with muxa_reply or `muxa msg reply`.",
+        request.id,
+        request.kind,
+        collaboration_request_source(request),
+    )
 }
 
 /// Tell each sender that a terminal reply is waiting. Reply bodies always stay
@@ -3370,6 +3665,53 @@ mod tests {
         }
     }
 
+    struct FailingCollaborationWakeBackend {
+        inner: CollaborationWakeBackend,
+    }
+
+    impl PaneBackend for FailingCollaborationWakeBackend {
+        fn kind(&self) -> HostKind {
+            self.inner.kind()
+        }
+
+        fn list_panes(&self) -> Vec<PaneInfo> {
+            self.inner.list_panes()
+        }
+
+        fn resolve_pane(&self, pane_id: &str) -> Option<PaneInfo> {
+            self.inner.resolve_pane(pane_id)
+        }
+
+        fn capture_pane(&self, pane_id: &str) -> Option<String> {
+            self.inner.capture_pane(pane_id)
+        }
+
+        fn pane_pid_map(&self) -> HashMap<u32, String> {
+            self.inner.pane_pid_map()
+        }
+
+        fn current_pane(&self) -> Option<String> {
+            self.inner.current_pane()
+        }
+
+        fn focus_pane(&self, pane_id: &str) -> bool {
+            self.inner.focus_pane(pane_id)
+        }
+
+        fn send_text(&self, pane_id: &str, text: &str) -> bool {
+            self.inner
+                .sends
+                .lock()
+                .unwrap()
+                .push((pane_id.into(), text.into()));
+            false
+        }
+
+        fn caps(&self) -> BackendCaps {
+            BackendCaps::default()
+        }
+    }
+
     fn collaboration_pane(pane_id: &str, pane_index: &str) -> PaneInfo {
         PaneInfo {
             session_group: None,
@@ -3824,6 +4166,37 @@ mod tests {
         }
     }
 
+    async fn submit_and_stop_recovered_turn(
+        store: &muxa::SharedStore,
+        prompt: &str,
+    ) {
+        let id = AgentId {
+            kind: AgentKind::ClaudeCode,
+            session_id: "recipient".into(),
+            surface: None,
+            pane: Some("%2".into()),
+            tmux_socket: Some("default".into()),
+            cwd: Some("/repo".into()),
+        };
+        store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: id.clone(),
+                prompt: prompt.into(),
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+        store
+            .apply(&AgentEvent::TurnStopped {
+                id,
+                response: None,
+                recap: None,
+                ai_title: None,
+                idle_confirmed: false,
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+    }
+
     #[tokio::test]
     async fn full_wake_goes_through_a_live_channel_without_typing() {
         let (store, mailbox, recipient, request, sends, backend) = channel_test_fixture().await;
@@ -3844,10 +4217,11 @@ mod tests {
         assert!(sends.lock().unwrap().is_empty(), "nothing may be typed");
         let pushed = texts.try_recv().expect("one channel text");
         assert!(pushed.contains(&request.id));
-        assert!(pushed.contains("channel body"));
+        assert!(pushed.contains("delivered only once claimed"));
+        assert!(!pushed.contains("channel body"));
         assert!(texts.try_recv().is_err(), "exactly one channel text");
         let stored = mailbox.get_for(&recipient, &request.id).await.unwrap();
-        assert_eq!(stored.status, RequestStatus::Claimed);
+        assert_eq!(stored.status, RequestStatus::Queued);
         assert!(stored.notified_at.is_some());
         assert_eq!(channel.pending.len(), 1);
     }
@@ -3923,10 +4297,10 @@ mod tests {
             assert_eq!(delivered[0], ("%2".into(), pushed));
             assert_eq!(delivered[1], ("%2".into(), "\r".into()));
         }
-        assert!(channel.pending.is_empty());
+        assert_eq!(channel.pending.len(), 1);
         assert!(!mailbox.has_usable_channel(&recipient));
 
-        // A second settle must not type it again.
+        // The typed fallback remains watched as the first attempt.
         settle_channel_deliveries(&mailbox, &store, &backends, &mut channel).await;
         assert_eq!(sends.lock().unwrap().len(), 2);
     }
@@ -3966,8 +4340,603 @@ mod tests {
         settle_channel_deliveries(&mailbox, &store, &backends, &mut channel).await;
 
         assert!(sends.lock().unwrap().is_empty());
-        assert!(channel.pending.is_empty());
+        assert_eq!(channel.pending.len(), 1);
         assert!(mailbox.has_usable_channel(&recipient));
+    }
+
+    #[tokio::test]
+    async fn channel_claim_drops_the_watch_without_retry() {
+        let (store, mailbox, recipient, request, sends, backend) = channel_test_fixture().await;
+        let (_id, mut texts) = mailbox.register_channel(channel_origin("%2"));
+        let mut channel = enabled_channel(20);
+        let mut inflight = HashSet::new();
+        wake_idle_collaboration_peers_with_channel(
+            &mailbox,
+            &store,
+            std::slice::from_ref(&backend),
+            CollaborationWakePayload::Full,
+            &mut inflight,
+            &mut channel,
+        )
+        .await;
+        assert!(texts.try_recv().is_ok());
+
+        mailbox.claim_for(&recipient).await.unwrap();
+        settle_channel_deliveries(&mailbox, &store, &[backend], &mut channel).await;
+
+        assert!(channel.pending.is_empty());
+        assert_eq!(
+            mailbox
+                .get_for(&recipient, &request.id)
+                .await
+                .unwrap()
+                .status,
+            RequestStatus::Claimed
+        );
+        assert!(sends.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn channel_turn_without_claim_retries_once_then_fails() {
+        let (store, mailbox, recipient, request, sends, backend) = channel_test_fixture().await;
+        let (_id, mut texts) = mailbox.register_channel(channel_origin("%2"));
+        let backends = [backend];
+        let mut channel = enabled_channel(20);
+        let mut inflight = HashSet::new();
+        wake_idle_collaboration_peers_with_channel(
+            &mailbox,
+            &store,
+            &backends,
+            CollaborationWakePayload::Full,
+            &mut inflight,
+            &mut channel,
+        )
+        .await;
+        let first = texts.try_recv().unwrap();
+        let agent_id = AgentId {
+            kind: AgentKind::ClaudeCode,
+            session_id: "recipient".into(),
+            surface: None,
+            pane: Some("%2".into()),
+            tmux_socket: Some("default".into()),
+            cwd: Some("/repo".into()),
+        };
+        store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: agent_id.clone(),
+                prompt: first.clone(),
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+        settle_channel_deliveries(&mailbox, &store, &backends, &mut channel).await;
+        store
+            .apply(&AgentEvent::TurnStopped {
+                id: agent_id.clone(),
+                response: None,
+                recap: None,
+                ai_title: None,
+                idle_confirmed: false,
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+        settle_channel_deliveries(&mailbox, &store, &backends, &mut channel).await;
+        let second = texts.try_recv().expect("one retry notice");
+        assert_eq!(second, first);
+        assert_eq!(channel.pending.len(), 1);
+
+        store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: agent_id.clone(),
+                prompt: second,
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+        settle_channel_deliveries(&mailbox, &store, &backends, &mut channel).await;
+        store
+            .apply(&AgentEvent::TurnStopped {
+                id: agent_id,
+                response: None,
+                recap: None,
+                ai_title: None,
+                idle_confirmed: false,
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+        settle_channel_deliveries(&mailbox, &store, &backends, &mut channel).await;
+
+        let failed = mailbox.get_for(&recipient, &request.id).await.unwrap();
+        assert_eq!(failed.status, RequestStatus::Failed);
+        assert!(failed.reply.as_ref().unwrap().body.starts_with("전달 실패"));
+        assert!(failed.reply_notified_at.is_none());
+        assert!(channel.pending.is_empty());
+        assert!(sends.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn recovered_idle_watch_waits_for_channel_then_pushes_once() {
+        let (store, mailbox, recipient, request, sends, backend) = channel_test_fixture().await;
+        mailbox
+            .set_channel_claim_watch(&request.id, 1, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        let mut channel = enabled_channel(0);
+        channel.restore_claim_watches(vec![mailbox
+            .get_for(&recipient, &request.id)
+            .await
+            .unwrap()]);
+        settle_channel_deliveries(&mailbox, &store, &[backend], &mut channel).await;
+        assert!(sends.lock().unwrap().is_empty());
+        assert!(!mailbox.has_usable_channel(&recipient));
+        assert_eq!(channel.pending.len(), 1);
+
+        let (_id, mut texts) = mailbox.register_channel(channel_origin("%2"));
+        settle_channel_deliveries(&mailbox, &store, &[], &mut channel).await;
+        assert!(sends.lock().unwrap().is_empty());
+        assert!(texts.try_recv().is_ok());
+        assert!(texts.try_recv().is_err());
+        assert_eq!(channel.pending[0].attempt, 1);
+    }
+
+    #[tokio::test]
+    async fn recovered_watch_after_deadline_types_once() {
+        let (store, mailbox, recipient, request, sends, backend) = channel_test_fixture().await;
+        mailbox
+            .set_channel_claim_watch(&request.id, 1, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        let mut channel = enabled_channel(0);
+        channel.restore_claim_watches(vec![mailbox
+            .get_for(&recipient, &request.id)
+            .await
+            .unwrap()]);
+        channel.pending[0].recovery_deadline =
+            Some(OffsetDateTime::now_utc() - time::Duration::SECOND);
+        settle_channel_deliveries(&mailbox, &store, &[backend], &mut channel).await;
+        assert_eq!(sends.lock().unwrap().len(), 2);
+        settle_channel_deliveries(&mailbox, &store, &[], &mut channel).await;
+        assert_eq!(sends.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn recovered_ended_turn_retries_attempt_two_through_channel() {
+        let (store, mailbox, recipient, request, sends, backend) = channel_test_fixture().await;
+        mailbox
+            .set_channel_claim_watch(&request.id, 1, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        let mut channel = enabled_channel(20);
+        channel.restore_claim_watches(vec![mailbox
+            .get_for(&recipient, &request.id)
+            .await
+            .unwrap()]);
+        let (_id, mut texts) = mailbox.register_channel(channel_origin("%2"));
+        let id = AgentId {
+            kind: AgentKind::ClaudeCode,
+            session_id: "recipient".into(),
+            surface: None,
+            pane: Some("%2".into()),
+            tmux_socket: Some("default".into()),
+            cwd: Some("/repo".into()),
+        };
+        store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: id.clone(),
+                prompt: "recovered".into(),
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+        store
+            .apply(&AgentEvent::TurnStopped {
+                id,
+                response: None,
+                recap: None,
+                ai_title: None,
+                idle_confirmed: false,
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+        settle_channel_deliveries(&mailbox, &store, &[backend], &mut channel).await;
+        assert!(sends.lock().unwrap().is_empty());
+        assert!(texts.try_recv().is_ok());
+        assert_eq!(channel.pending[0].attempt, 2);
+        assert_eq!(
+            mailbox
+                .get_for(&recipient, &request.id)
+                .await
+                .unwrap()
+                .channel_claim_watch
+                .unwrap()
+                .attempt,
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn recovered_retry_is_not_pushed_twice() {
+        let (store, mailbox, recipient, request, sends, backend) = channel_test_fixture().await;
+        mailbox
+            .set_channel_claim_watch(&request.id, 1, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        let mut channel = enabled_channel(20);
+        channel.restore_claim_watches(vec![mailbox
+            .get_for(&recipient, &request.id)
+            .await
+            .unwrap()]);
+        let (_id, mut texts) = mailbox.register_channel(channel_origin("%2"));
+        submit_and_stop_recovered_turn(&store, "recovered").await;
+
+        settle_channel_deliveries(&mailbox, &store, &[backend], &mut channel).await;
+        let first = texts.try_recv().expect("one retry push");
+        assert!(texts.try_recv().is_err());
+        assert!(sends.lock().unwrap().is_empty());
+        assert_eq!(channel.pending[0].attempt, 2);
+
+        settle_channel_deliveries(&mailbox, &store, &[], &mut channel).await;
+        assert!(texts.try_recv().is_err());
+        assert!(sends.lock().unwrap().is_empty());
+        assert!(first.contains(&request.id));
+    }
+
+    #[tokio::test]
+    async fn recovered_retry_waits_for_channel_across_user_turns() {
+        let (store, mailbox, recipient, request, sends, backend) = channel_test_fixture().await;
+        mailbox
+            .set_channel_claim_watch(&request.id, 1, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        let mut channel = enabled_channel(20);
+        channel.restore_claim_watches(vec![mailbox
+            .get_for(&recipient, &request.id)
+            .await
+            .unwrap()]);
+        submit_and_stop_recovered_turn(&store, "recovered").await;
+
+        settle_channel_deliveries(&mailbox, &store, &[backend], &mut channel).await;
+        assert!(sends.lock().unwrap().is_empty());
+        assert_eq!(channel.pending[0].attempt, 1);
+        assert_eq!(
+            mailbox
+                .get_for(&recipient, &request.id)
+                .await
+                .unwrap()
+                .channel_claim_watch
+                .unwrap()
+                .attempt,
+            1
+        );
+
+        submit_and_stop_recovered_turn(&store, "another user turn").await;
+        settle_channel_deliveries(&mailbox, &store, &[], &mut channel).await;
+        assert!(sends.lock().unwrap().is_empty());
+        assert_eq!(channel.pending[0].attempt, 1);
+
+        let (_id, mut texts) = mailbox.register_channel(channel_origin("%2"));
+        settle_channel_deliveries(&mailbox, &store, &[], &mut channel).await;
+        assert!(sends.lock().unwrap().is_empty());
+        assert!(texts.try_recv().is_ok());
+        assert!(texts.try_recv().is_err());
+        assert_eq!(channel.pending[0].attempt, 2);
+        assert_eq!(
+            mailbox
+                .get_for(&recipient, &request.id)
+                .await
+                .unwrap()
+                .channel_claim_watch
+                .unwrap()
+                .attempt,
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn recovered_waiting_retry_types_once_after_deadline() {
+        let (store, mailbox, recipient, request, sends, backend) = channel_test_fixture().await;
+        mailbox
+            .set_channel_claim_watch(&request.id, 1, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        let mut channel = enabled_channel(20);
+        channel.restore_claim_watches(vec![mailbox
+            .get_for(&recipient, &request.id)
+            .await
+            .unwrap()]);
+        submit_and_stop_recovered_turn(&store, "recovered").await;
+
+        settle_channel_deliveries(
+            &mailbox,
+            &store,
+            std::slice::from_ref(&backend),
+            &mut channel,
+        )
+        .await;
+        assert!(sends.lock().unwrap().is_empty());
+        channel.pending[0].recovery_deadline =
+            Some(OffsetDateTime::now_utc() - time::Duration::SECOND);
+        settle_channel_deliveries(&mailbox, &store, &[backend], &mut channel).await;
+
+        assert_eq!(sends.lock().unwrap().len(), 2);
+        assert_eq!(sends.lock().unwrap()[1], ("%2".into(), "\r".into()));
+        assert_eq!(
+            mailbox
+                .get_for(&recipient, &request.id)
+                .await
+                .unwrap()
+                .channel_claim_watch
+                .unwrap()
+                .attempt,
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_full_delivery_does_not_type_a_notice() {
+        let (store, mailbox, _recipient, request, sends, backend) = channel_test_fixture().await;
+        let failing: muxa::SharedBackend = Arc::new(FailingCollaborationWakeBackend {
+            inner: CollaborationWakeBackend {
+                panes: backend.list_panes(),
+                sends: sends.clone(),
+            },
+        });
+
+        wake_idle_collaboration_peers_with_full_payload(&mailbox, &store, &[failing]).await;
+
+        let delivered = sends.lock().unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert!(delivered[0].1.contains(&request.body));
+        assert!(!delivered[0].1.contains("Claim/read it with muxa_inbox"));
+    }
+
+    #[tokio::test]
+    async fn interrupted_direct_delivery_uses_recovery_notice_with_channel() {
+        let (store, mailbox, recipient, request, sends, backend) = channel_test_fixture().await;
+        mailbox
+            .prepare_direct_wake(&recipient, &request.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let (_id, mut texts) = mailbox.register_channel(channel_origin("%2"));
+        let mut channel = enabled_channel(20);
+        let mut inflight = HashSet::new();
+
+        wake_idle_collaboration_peers_with_channel(
+            &mailbox,
+            &store,
+            &[backend],
+            CollaborationWakePayload::Full,
+            &mut inflight,
+            &mut channel,
+        )
+        .await;
+
+        assert!(sends.lock().unwrap().is_empty());
+        let delivered = texts.try_recv().expect("one channel text");
+        assert!(delivered.contains("delivery was interrupted"));
+        assert!(!delivered.contains("delivered only once claimed"));
+        assert!(!delivered.contains(&request.body));
+        assert!(texts.try_recv().is_err(), "exactly one channel text");
+        let stored = mailbox.get_for(&recipient, &request.id).await.unwrap();
+        assert_eq!(stored.status, RequestStatus::Claimed);
+        assert!(stored.notified_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn recovered_typed_retry_persists_attempt_two_and_is_not_retyped() {
+        let (store, mailbox, recipient, request, sends, backend) = channel_test_fixture().await;
+        mailbox
+            .set_channel_claim_watch(&request.id, 1, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        let mut channel = enabled_channel(0);
+        channel.restore_claim_watches(vec![mailbox
+            .get_for(&recipient, &request.id)
+            .await
+            .unwrap()]);
+        channel.pending[0].recovery_deadline =
+            Some(OffsetDateTime::now_utc() - time::Duration::SECOND);
+        let id = AgentId {
+            kind: AgentKind::ClaudeCode,
+            session_id: "recipient".into(),
+            surface: None,
+            pane: Some("%2".into()),
+            tmux_socket: Some("default".into()),
+            cwd: Some("/repo".into()),
+        };
+        store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: id.clone(),
+                prompt: "recovered".into(),
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+        store
+            .apply(&AgentEvent::TurnStopped {
+                id,
+                response: None,
+                recap: None,
+                ai_title: None,
+                idle_confirmed: false,
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+        settle_channel_deliveries(&mailbox, &store, &[backend], &mut channel).await;
+        assert_eq!(sends.lock().unwrap().len(), 2);
+        assert_eq!(
+            mailbox
+                .get_for(&recipient, &request.id)
+                .await
+                .unwrap()
+                .channel_claim_watch
+                .unwrap()
+                .attempt,
+            2
+        );
+        settle_channel_deliveries(&mailbox, &store, &[], &mut channel).await;
+        assert_eq!(sends.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn unsubmitted_fallback_fails_the_queued_request() {
+        let (store, mailbox, recipient, request, _sends, _backend) = channel_test_fixture().await;
+        mailbox
+            .set_channel_claim_watch(&request.id, 1, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        let mut channel = enabled_channel(0);
+        channel.restore_claim_watches(vec![mailbox
+            .get_for(&recipient, &request.id)
+            .await
+            .unwrap()]);
+        channel.pending[0].recovery_deadline =
+            Some(OffsetDateTime::now_utc() - time::Duration::SECOND);
+        settle_channel_deliveries(&mailbox, &store, &[], &mut channel).await;
+        let failed = mailbox.get_for(&recipient, &request.id).await.unwrap();
+        assert_eq!(failed.status, RequestStatus::Failed);
+        assert!(failed.reply.unwrap().body.starts_with("전달 실패"));
+        assert!(channel.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recovered_attempt_two_ended_turn_fails_without_delivery() {
+        let (store, mailbox, recipient, request, sends, backend) = channel_test_fixture().await;
+        mailbox
+            .set_channel_claim_watch(&request.id, 2, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        let mut channel = enabled_channel(20);
+        channel.restore_claim_watches(vec![mailbox
+            .get_for(&recipient, &request.id)
+            .await
+            .unwrap()]);
+        let (_id, mut texts) = mailbox.register_channel(channel_origin("%2"));
+        let id = AgentId {
+            kind: AgentKind::ClaudeCode,
+            session_id: "recipient".into(),
+            surface: None,
+            pane: Some("%2".into()),
+            tmux_socket: Some("default".into()),
+            cwd: Some("/repo".into()),
+        };
+        store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: id.clone(),
+                prompt: "recovered".into(),
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+        store
+            .apply(&AgentEvent::TurnStopped {
+                id,
+                response: None,
+                recap: None,
+                ai_title: None,
+                idle_confirmed: false,
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+        settle_channel_deliveries(&mailbox, &store, &[backend], &mut channel).await;
+        let failed = mailbox.get_for(&recipient, &request.id).await.unwrap();
+        assert_eq!(failed.status, RequestStatus::Failed);
+        assert!(failed.reply.unwrap().body.starts_with("전달 실패"));
+        assert!(texts.try_recv().is_err());
+        assert!(sends.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unknown_recipient_watch_is_kept_then_cleared_without_failure() {
+        let (store, mailbox, known_recipient, seed_request, _, _) = channel_test_fixture().await;
+        let mut recipient = known_recipient;
+        recipient.pane = "%9".into();
+        recipient.agent_session_id = "unknown".into();
+        let request = mailbox
+            .create(
+                seed_request.from.clone(),
+                recipient.clone(),
+                NewRequest {
+                    body: "unknown recipient".into(),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        mailbox
+            .set_channel_claim_watch(&request.id, 1, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        let mut channel = enabled_channel(0);
+        channel.restore_claim_watches(vec![mailbox
+            .get_for(&recipient, &request.id)
+            .await
+            .unwrap()]);
+        settle_channel_deliveries(&mailbox, &store, &[], &mut channel).await;
+        assert!(mailbox
+            .get_for(&recipient, &request.id)
+            .await
+            .unwrap()
+            .channel_claim_watch
+            .is_some());
+        channel.pending[0].recovery_deadline =
+            Some(OffsetDateTime::now_utc() - time::Duration::SECOND);
+        settle_channel_deliveries(&mailbox, &store, &[], &mut channel).await;
+        let request = mailbox.get_for(&recipient, &request.id).await.unwrap();
+        assert_eq!(request.status, RequestStatus::Queued);
+        assert!(request.channel_claim_watch.is_none());
+        assert!(channel.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_notice_without_expected_reply_still_wakes_sender() {
+        let (store, mailbox, recipient, request, sends, backend) = channel_test_fixture().await;
+        let notice = mailbox
+            .create(
+                request.from.clone(),
+                recipient,
+                NewRequest {
+                    kind: RequestKind::Notice,
+                    body: "notice".into(),
+                    expects_reply: false,
+                    work_mode: WorkMode::ReadOnly,
+                    thread_id: None,
+                    parent_request_id: None,
+                    workspace_id: None,
+                    work_id: None,
+                    run_id: None,
+                    paths: Vec::new(),
+                    artifacts: Vec::new(),
+                    links: Vec::new(),
+                    air_artifacts: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        mailbox
+            .fail_delivery(&notice.id, "recipient@%2", 1, "test")
+            .await
+            .unwrap();
+        assert_eq!(mailbox.pending_reply_unnotified().await.len(), 1);
+
+        let panes = vec![collaboration_pane("%1", "0"), collaboration_pane("%2", "1")];
+        let participants = muxa::collaboration::participants_from(&store.snapshot().await, &panes);
+        let sender = participants
+            .iter()
+            .find(|p| p.pane == "%1")
+            .unwrap()
+            .clone();
+        let mut channel = enabled_channel(20);
+        let replies = mailbox.pending_reply_unnotified().await;
+        wake_senders_of_ready_replies(
+            &mailbox,
+            &participants,
+            &[backend],
+            &mut channel,
+            replies,
+            &mut HashSet::new(),
+        )
+        .await;
+        assert_eq!(sends.lock().unwrap().len(), 2);
+        let failed = mailbox.get_for(&sender, &notice.id).await.unwrap();
+        assert_eq!(failed.status, RequestStatus::Failed);
+        assert!(failed.reply_notified_at.is_some());
     }
 
     #[tokio::test]

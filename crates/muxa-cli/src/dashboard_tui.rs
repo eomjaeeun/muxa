@@ -5310,6 +5310,7 @@ mod tests {
             created_at: now,
             claimed_at: (status == RequestStatus::Claimed).then_some(now),
             wake_delivery: None,
+            channel_claim_watch: None,
             notified_at: None,
             reply_notified_at: None,
             reply_read_at: None,

@@ -3878,7 +3878,11 @@ async fn handle(
                         return Ok(());
                     }
                     let (id, texts) = collaboration.register_channel(origin);
-                    tracing::debug!(channel_id = id, kind, "collaboration channel subscriber registered");
+                    tracing::debug!(
+                        channel_id = id,
+                        kind,
+                        "collaboration channel subscriber registered"
+                    );
                     let result = stream_channel_texts(writer, texts, stream_proto).await;
                     collaboration.unregister_channel(id);
                     tracing::debug!(channel_id = id, "collaboration channel subscriber closed");
@@ -4836,14 +4840,15 @@ impl Client {
         origin: &CollaborationOrigin,
     ) -> Result<CollaborationChannelStream, RuntimeError> {
         tokio::time::timeout(CLIENT_CALL_TIMEOUT, async {
-            let stream = UnixStream::connect(&self.socket_path)
-                .await
-                .map_err(|error| match error.kind() {
-                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound => {
-                        RuntimeError::NotConnected(self.socket_path.clone())
-                    }
-                    _ => RuntimeError::Io(error),
-                })?;
+            let stream =
+                UnixStream::connect(&self.socket_path)
+                    .await
+                    .map_err(|error| match error.kind() {
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound => {
+                            RuntimeError::NotConnected(self.socket_path.clone())
+                        }
+                        _ => RuntimeError::Io(error),
+                    })?;
             let (reader, mut writer) = stream.into_split();
             let mut reader = BufReader::new(reader);
             self.send_hello(&mut reader, &mut writer).await?;
