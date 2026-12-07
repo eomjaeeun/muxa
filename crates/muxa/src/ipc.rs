@@ -4641,6 +4641,8 @@ impl FleetUpdateStream {
 /// Client end of a `collaboration_channel` stream.
 pub struct CollaborationChannelStream {
     reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    // Keep the write half open: socat treats client EOF as a full connection close.
+    _writer: OwnedWriteHalf,
     line: String,
 }
 
@@ -4869,9 +4871,9 @@ impl Client {
                     ack["error"].as_str().unwrap_or("(no error message)")
                 ))));
             }
-            drop(writer);
             Ok(CollaborationChannelStream {
                 reader,
+                _writer: writer,
                 line: String::new(),
             })
         })
@@ -6811,6 +6813,83 @@ mod tests {
 
         tx.send(()).unwrap();
         handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn collaboration_channel_stays_open_through_a_half_close_proxy() {
+        let dir = tempdir().unwrap();
+        let daemon_sock = dir.path().join("muxa-collaboration-channel-daemon.sock");
+        let proxy_sock = dir.path().join("muxa-collaboration-channel-proxy.sock");
+        let store = Store::shared();
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let server = Server::new(daemon_sock.clone(), store).with_collaboration(mailbox.clone());
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let server_handle = tokio::spawn(async move { server.run(shutdown_rx).await.unwrap() });
+        wait_for_socket(&daemon_sock).await;
+
+        let listener = UnixListener::bind(&proxy_sock).unwrap();
+        let daemon_sock_for_proxy = daemon_sock.clone();
+        let proxy_handle = tokio::spawn(async move {
+            let (client, _) = listener.accept().await.unwrap();
+            let daemon = UnixStream::connect(daemon_sock_for_proxy).await.unwrap();
+            let (mut client_reader, mut client_writer) = client.into_split();
+            let (mut daemon_reader, mut daemon_writer) = daemon.into_split();
+            let server_to_client = tokio::spawn(async move {
+                tokio::io::copy(&mut daemon_reader, &mut client_writer).await
+            });
+            tokio::io::copy(&mut client_reader, &mut daemon_writer)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            server_to_client.abort();
+        });
+
+        let origin = CollaborationOrigin {
+            pane: "%2".into(),
+            socket: Some("default".into()),
+            console: false,
+        };
+        let mut channel = Client::new(proxy_sock)
+            .collaboration_channel(&origin)
+            .await
+            .unwrap();
+
+        // socat closes both directions shortly after seeing client EOF. The
+        // channel must still be registered after that window has elapsed.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let participant = Participant {
+            agent_kind: AgentKind::ClaudeCode,
+            agent_session_id: "recipient".into(),
+            pane: "%2".into(),
+            socket: Some("default".into()),
+            pane_pid: None,
+            room: collaboration::RoomId {
+                host: "tmux".into(),
+                socket: Some("default".into()),
+                window_id: "@1".into(),
+            },
+            tmux_session_id: Some("$1".into()),
+            tmux_session_name: Some("collaboration".into()),
+            window_name: Some("agents".into()),
+            state: AgentState::Idle,
+            cwd: Some("/repo".into()),
+            alias: None,
+            roles: Vec::new(),
+            console: false,
+        };
+        assert!(mailbox.push_channel(&participant, "still connected"));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), channel.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            Some("still connected".into())
+        );
+
+        drop(channel);
+        proxy_handle.await.unwrap();
+        shutdown_tx.send(()).unwrap();
+        server_handle.await.unwrap();
     }
 
     #[tokio::test]
